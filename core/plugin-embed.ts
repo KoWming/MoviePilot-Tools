@@ -20,7 +20,11 @@ export function getPluginEmbedNonce(urlValue: string): string {
 
 export function isPluginRouteHash(hash: string): boolean {
   const value = hash.toLowerCase()
-  return /#\/plugins(?:[/?]|$)/.test(value) || /#\/plugin(?:[/?]|$)/.test(value)
+  return (
+    /#\/plugins(?:[/?]|$)/.test(value) ||
+    /#\/plugin(?:[/?]|$)/.test(value) ||
+    /#\/plugin-app(?:[/?]|$)/.test(value)
+  )
 }
 
 export function isPluginEmbedCandidate(urlValue: string, inIframe: boolean): boolean {

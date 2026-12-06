@@ -142,28 +142,52 @@ async function requestAccessToken(opts: {
   form.set('username', opts.username)
   form.set('password', opts.password)
   if (opts.otp_password) form.set('otp_password', opts.otp_password)
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort(new DOMException('Auth request timeout', 'TimeoutError'))
+  }, 15_000)
   try {
     const res = await fetch(`${base}/api/v1/login/access-token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
+      signal: controller.signal,
     })
     if (!res.ok) {
-      const mfa = (res.headers.get('X-MFA-Required') || '').toLowerCase() === 'true'
+      const mfaHeader = (res.headers.get('X-MFA-Required') || '').toLowerCase() === 'true'
       let detail = `登录失败 (HTTP ${res.status})`
+      let hasMfaMethods = false
       try {
-        const body = (await res.json()) as { detail?: string }
-        if (body?.detail) detail = String(body.detail)
+        const body = (await res.json()) as {
+          detail?: unknown
+          message?: unknown
+          data?: { mfa_methods?: unknown } | null
+        }
+        const messageText =
+          (typeof body?.message === 'string' && body.message.trim()) ||
+          (typeof body?.detail === 'string' && body.detail.trim()) ||
+          ''
+        if (messageText) detail = messageText
+        hasMfaMethods = Array.isArray(body?.data?.mfa_methods) && body.data.mfa_methods.length > 0
       } catch {
         // 响应不是 JSON 时保留 HTTP 错误
       }
-      return { ok: false, message: detail, mfaRequired: mfa || /双重|验证码|mfa|otp/i.test(detail) }
+      return {
+        ok: false,
+        message: detail,
+        mfaRequired: mfaHeader || hasMfaMethods || /二次验证|双重|验证码|mfa|otp/i.test(detail),
+      }
     }
     const data = (await res.json()) as LoginResponse
     if (!data.access_token) return { ok: false, message: '未返回访问令牌' }
     return { ok: true, data }
   } catch (error) {
+    if (timedOut) return { ok: false, message: '登录请求超时，请检查服务器地址与网络连接' }
     return { ok: false, message: String(error) }
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -423,5 +447,6 @@ export async function isLoggedIn(): Promise<boolean> {
 }
 
 export async function ping(): Promise<boolean> {
-  return (await api.get('/api/v1/system/env')).ok
+  const res = await api.get<{ success?: boolean }>('/api/v1/user/current')
+  return res.ok && res.data?.success !== false
 }

@@ -26,6 +26,23 @@ export async function sha256Hex(data: string): Promise<string> {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
+/** 使用 PBKDF2-HMAC-SHA256 派生高强度口令/PIN 校验摘要 */
+export async function derivePbkdf2Hex(
+  password: string,
+  salt: Uint8Array,
+  iterations = 600_000,
+): Promise<string> {
+  const base = await crypto.subtle.importKey('raw', te.encode(password), 'PBKDF2', false, [
+    'deriveBits',
+  ])
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: salt as BufferSource, iterations, hash: 'SHA-256' },
+    base,
+    256,
+  )
+  return [...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+
 /** 密码（PIN/口令）→ AES-256-GCM 密钥 */
 export async function deriveAesKey(
   password: string,

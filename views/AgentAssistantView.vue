@@ -438,6 +438,15 @@ const md = new MarkdownIt({
   linkify: true,
   typographer: true,
 })
+// 扩展特权页仅允许渲染安全的标准外链与站内锚点，阻断 data:/javascript:/blob:/file: 协议
+md.validateLink = (rawUrl: string): boolean => {
+  const trimmed = (rawUrl || '').trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith('#') || (trimmed.startsWith('/') && !trimmed.startsWith('//'))) {
+    return true
+  }
+  return /^(?:https?:|mailto:)/i.test(trimmed)
+}
 md.use(mila, {
   attrs: {
     target: '_blank',
@@ -926,20 +935,40 @@ function applyStreamEvent(event: AgentStreamEvent, assistant: AgentChatMessage):
   switch (event.type) {
     case 'start':
       if (event.session_id) sessionId.value = event.session_id
+      if (event.assistant_message_id) assistant.id = event.assistant_message_id
       break
     case 'delta':
       assistant.content += event.content || ''
       break
-    case 'tool':
+    case 'tool': {
+      const toolId = String(event.id || event.tool_call_id || '').trim()
+      const eventStatus = String(event.status || 'running').toLowerCase()
+      const existing = toolId ? assistant.tools.find((t) => t.id === toolId) : undefined
+      if (eventStatus !== 'running') {
+        if (existing) {
+          existing.status = 'done'
+        } else {
+          assistant.tools.forEach((t) => {
+            if (t.status === 'running') t.status = 'done'
+          })
+        }
+        break
+      }
+      if (existing) {
+        existing.message =
+          event.message || event.message_i18n || event.tool_name || existing.message
+        break
+      }
       assistant.tools.forEach((t) => {
         if (t.status === 'running') t.status = 'done'
       })
       assistant.tools.push({
-        id: createId('tool'),
-        message: event.message || event.message_i18n || '工具调用',
+        id: toolId || createId('tool'),
+        message: event.message || event.message_i18n || event.tool_name || '工具调用',
         status: 'running',
       })
       break
+    }
     case 'attachment':
       if (event.attachment?.url || event.attachment?.download_url) {
         assistant.attachments.push({
@@ -1028,6 +1057,9 @@ async function handleChoiceClick(
         text: agentMessage || choiceSelection.selected_value || button.callback_data,
         display_text: choiceSelection.selected_label || choiceSelection.selected_description,
         session_id: sessionId.value,
+        choice_selection: choiceSelection,
+        original_message_id: String(result.original_message_id || message.id),
+        original_chat_id: String(result.original_chat_id || sessionId.value || '') || null,
         echo_user: false,
       },
       {

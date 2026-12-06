@@ -192,16 +192,26 @@ function normalizeCredentialPayload(value: unknown): CredentialsLocalJsonPayload
     })
   const blacklist = (Array.isArray(payload.blacklist) ? payload.blacklist : [])
     .filter((item) => item && typeof item.domain === 'string' && item.domain.trim())
-    .map((item) => ({
-      id: typeof item.id === 'string' && item.id ? item.id : crypto.randomUUID(),
-      domain: item.domain.trim(),
-      name: typeof item.name === 'string' ? item.name : undefined,
-      blockLoginFill: item.blockLoginFill === true,
-      blockCaptchaFill: item.blockCaptchaFill === true,
-      blockCredentialSavePrompt: item.blockCredentialSavePrompt === true,
-      createdAt: normalizeDate(item.createdAt, now),
-      updatedAt: normalizeDate(item.updatedAt, now),
-    }))
+    .map((item) => {
+      const hasExplicitRule =
+        typeof item.blockLoginFill === 'boolean' ||
+        typeof item.blockCaptchaFill === 'boolean' ||
+        typeof item.blockTotpFill === 'boolean' ||
+        typeof item.blockCredentialSavePrompt === 'boolean'
+      return {
+        id: typeof item.id === 'string' && item.id ? item.id : crypto.randomUUID(),
+        domain: item.domain.trim(),
+        name: typeof item.name === 'string' ? item.name : undefined,
+        blockLoginFill: hasExplicitRule ? item.blockLoginFill === true : true,
+        blockCaptchaFill: item.blockCaptchaFill === true,
+        blockTotpFill: item.blockTotpFill === true,
+        blockCredentialSavePrompt: hasExplicitRule
+          ? item.blockCredentialSavePrompt === true
+          : true,
+        createdAt: normalizeDate(item.createdAt, now),
+        updatedAt: normalizeDate(item.updatedAt, now),
+      }
+    })
   return {
     version: 1,
     exportedAt: normalizeDate(payload.exportedAt, now),

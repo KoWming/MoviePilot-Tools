@@ -277,6 +277,31 @@
         />
       </div>
 
+      <div class="frequency-block">
+        <div class="setting-title">网页增强作用范围</div>
+        <el-radio-group
+          v-model="webEmbed.siteScopeMode"
+          class="frequency-options"
+          :disabled="webEmbedSaving"
+          @change="saveWebEmbedConfigForm"
+        >
+          <el-radio value="all" class="frequency-option">
+            <div class="frequency-content">
+              <div class="frequency-title">全部网页生效（排除黑名单）</div>
+              <div class="frequency-desc">在所有网页按需提供凭据提示与自动填充，黑名单站点除外。</div>
+            </div>
+          </el-radio>
+          <el-radio value="configured" class="frequency-option">
+            <div class="frequency-content">
+              <div class="frequency-title">仅关联站点生效</div>
+              <div class="frequency-desc">
+                仅在 PT 站点、MoviePilot 服务及已存凭据/两步验证的站点运行，不介入其他网页。
+              </div>
+            </div>
+          </el-radio>
+        </el-radio-group>
+      </div>
+
       <div class="setting-row interval-row">
         <div class="setting-main">
           <div class="setting-title">种子详情页一键下载</div>

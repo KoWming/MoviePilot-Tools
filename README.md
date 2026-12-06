@@ -10,7 +10,7 @@
   [![WXT](https://img.shields.io/badge/WXT-0.19-8b5cf6.svg?style=flat-square)](https://wxt.dev/)
   [![Vue 3](https://img.shields.io/badge/Vue-3.x-42b883.svg?style=flat-square)](https://vuejs.org/)
   [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178c6.svg?style=flat-square)](https://www.typescriptlang.org/)
-  [![Version](https://img.shields.io/badge/version-2.1.1-1677ff.svg?style=flat-square)](#-当前版本)
+  [![Version](https://img.shields.io/badge/version-2.3.0-1677ff.svg?style=flat-square)](#-当前版本)
   [![License](https://img.shields.io/badge/license-GPL--3.0-green.svg?style=flat-square)](LICENSE)
 </div>
 
@@ -375,6 +375,29 @@ npm run pack:icons
 
 ## 🚀 当前版本
 
+### `v2.3.0`
+
+- **✨ 新增功能**：
+  - **MoviePilot V3 全量适配**：兼容 V3 接口信封、用户信息、站点 Cookie 写入、未识别下载直推、插件内嵌页与智能助手交互流。
+  - **网页增强作用范围**：支持切换「全部网页生效（排除黑名单）」与「仅关联站点生效」模式。
+  - **黑名单四维控制**：新增独立的两步验证拦截开关，支持 `*.example.com` 通配符与内网端口隔离。
+  - **PT 详情页老种检索推送**：支持按标题关键词搜索、有限翻页及详情页直链兜底推送（#10）。
+- **🐛 BUG 修复**：
+  - 修复每日壁纸自动获取失效问题。
+  - 修复图片验证码与两步验证误识别填充到普通输入框的问题。
+  - 修复部分站点 CK / UA 差异误报及覆盖后仍提示更新的问题。
+  - 修复论坛登录验证码加载异常、黑名单不生效及第三方 WebUI 子窗口背景变白问题（#9, #6, #2）。
+  - 修复 WebDAV 含中文或特殊字符账号密码时连接报错的问题。
+- **⚡ 性能与安全优化**：
+  - 收紧扩展存储权限，剥离内容脚本敏感数据直连，移除网页 `sessionStorage` 明文密码暂存。
+  - 升级 PIN 为 PBKDF2 慢哈希并加入错误退避锁定，接入跨上下文存储互斥锁防止并发写覆盖。
+  - 补齐网络请求超时与单飞控制；低频视图与重型依赖按需分包，Popup 首屏体积缩减约 40%。
+
+<details>
+<summary><b>📜 点击展开历史版本更新说明（v2.1.1 及更早）</b></summary>
+
+<br>
+
 ### `v2.1.1`
 
 - **修复扩展安装包下载镜像 403 黑名单拦截**：
@@ -387,11 +410,6 @@ npm run pack:icons
   - 接入 `chrome.downloads.onChanged` 实时监听下载生命周期，若下载因网络异常、权限或拦截中断（`interrupted`），自动降级打开发布页，彻底避免卡死与静默失败。
 - **自动化测试**：
   - 完善镜像健康嗅探、降级寻址、直连回退与下载中断容灾测试，全量 244 项测试稳定通过。
-
-<details>
-<summary><b>📜 点击展开历史版本更新说明（v2.1.0 及更早）</b></summary>
-
-<br>
 
 ### `v2.1.0`
 

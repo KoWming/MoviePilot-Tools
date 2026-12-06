@@ -1,5 +1,5 @@
 <template>
-  <div class="pl-iframe-wrap">
+  <div class="pl-iframe-wrap" :style="{ backgroundColor: loadingBaseColor }">
     <el-alert
       v-if="!baseUrl"
       class="pl-tip"
@@ -26,6 +26,7 @@
         :src="iframeUrl"
         class="pl-iframe"
         :class="{ 'is-ready': iframeReady }"
+        :style="{ backgroundColor: loadingBaseColor }"
         @load="onIframeLoad"
       />
     </template>

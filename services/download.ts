@@ -51,12 +51,21 @@ export async function deleteTask(hash: string, name?: string): Promise<boolean> 
   return res.ok && (res.data?.success !== false)
 }
 
+function readDownloadErrorMessage(data: unknown, fallback?: string): string {
+  if (data && typeof data === 'object') {
+    const obj = data as { message?: unknown; detail?: unknown }
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim()
+    if (typeof obj.detail === 'string' && obj.detail.trim()) return obj.detail.trim()
+  }
+  return fallback || '请求失败'
+}
+
 /** 添加下载（不含媒体信息） */
 export async function addDownload(payload: AddDownloadRequest): Promise<{ ok: boolean; message?: string }> {
   const res = await api.post<{ success?: boolean; message?: string }>('/api/v1/download/add', payload)
-  if (!res.ok) return { ok: false, message: res.error || '请求失败' }
+  if (!res.ok) return { ok: false, message: readDownloadErrorMessage(res.data, res.error) }
   if (res.data && typeof res.data === 'object' && 'success' in res.data && res.data.success === false) {
-    return { ok: false, message: res.data.message || '添加失败' }
+    return { ok: false, message: readDownloadErrorMessage(res.data, '添加失败') }
   }
   return { ok: true }
 }
@@ -66,9 +75,9 @@ export async function addDownloadWithMedia(
   payload: AddDownloadRequest,
 ): Promise<{ ok: boolean; message?: string }> {
   const res = await api.post<{ success?: boolean; message?: string }>('/api/v1/download/', payload)
-  if (!res.ok) return { ok: false, message: res.error || '请求失败' }
+  if (!res.ok) return { ok: false, message: readDownloadErrorMessage(res.data, res.error) }
   if (res.data && typeof res.data === 'object' && 'success' in res.data && res.data.success === false) {
-    return { ok: false, message: res.data.message || '添加失败' }
+    return { ok: false, message: readDownloadErrorMessage(res.data, '添加失败') }
   }
   return { ok: true }
 }
@@ -83,18 +92,36 @@ export async function recognizeMedia(
   title: string,
   subtitle?: string,
 ): Promise<{ media_info?: Record<string, unknown> }> {
-  const res = await api.get<{ media_info?: Record<string, unknown> }>('/api/v1/media/recognize', {
+  const res = await api.get<unknown>('/api/v1/media/recognize', {
     title,
     ...(subtitle ? { subtitle } : {}),
   })
-  return res.ok && res.data ? res.data : {}
+  if (!res.ok || !res.data || typeof res.data !== 'object') return {}
+  const root = res.data as { success?: unknown; data?: unknown; media_info?: Record<string, unknown> }
+  if (root.success === false) return {}
+  if (root.data && typeof root.data === 'object' && !Array.isArray(root.data)) {
+    return root.data as { media_info?: Record<string, unknown> }
+  }
+  return root
+}
+
+export interface FetchSiteResourcesOptions {
+  page?: number
+  keyword?: string
 }
 
 export async function fetchSiteResources(
   siteId: number,
-  page = 0,
+  pageOrOptions: number | FetchSiteResourcesOptions = 0,
 ): Promise<{ ok: boolean; data: AddTorrentIn[]; message?: string }> {
-  const res = await api.get<unknown>(`/api/v1/site/resource/${siteId}`, { page })
+  const options =
+    typeof pageOrOptions === 'number' ? { page: pageOrOptions } : pageOrOptions || {}
+  const page = Number.isFinite(options.page) ? Number(options.page) : 0
+  const keyword = typeof options.keyword === 'string' ? options.keyword.trim() : ''
+  const query: Record<string, string | number> = { page }
+  if (keyword) query.keyword = keyword
+
+  const res = await api.get<unknown>(`/api/v1/site/resource/${siteId}`, query)
   if (!res.ok) return { ok: false, data: [], message: res.error || '站点资源请求失败' }
   if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
     const body = res.data as { success?: unknown; message?: unknown }

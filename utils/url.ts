@@ -25,6 +25,36 @@ export function hostnameOf(input: string): string {
   }
 }
 
+/** 规范化域名：剥离协议、路径、端口与前导 www. */
+export function normalizeDomain(value: string): string {
+  const input = (value || '').trim()
+  if (!input) return ''
+  try {
+    const source = /^[a-z][a-z\d+.-]*:\/\//i.test(input) ? input : `https://${input}`
+    return new URL(source).hostname.toLowerCase().replace(/^www\./, '')
+  } catch {
+    return input
+      .toLowerCase()
+      .replace(/^[a-z][a-z\d+.-]*:\/\//i, '')
+      .replace(/^www\./, '')
+      .split(/[/?#:]/, 1)[0]
+      .trim()
+  }
+}
+
+/** 判断两个主机或域名是否同域或互为父子域 */
+export function domainsMatch(host: string, domain: string): boolean {
+  const normalizedHost = normalizeDomain(host)
+  const normalizedDomain = normalizeDomain(domain)
+  return Boolean(
+    normalizedHost &&
+      normalizedDomain &&
+      (normalizedHost === normalizedDomain ||
+        normalizedHost.endsWith(`.${normalizedDomain}`) ||
+        normalizedDomain.endsWith(`.${normalizedHost}`)),
+  )
+}
+
 /** 判断主机是否仅适用于本机或内网，避免公网环境发起无效图标请求。 */
 export function isPrivateHost(input: string): boolean {
   const raw = (input || '').trim().toLowerCase()

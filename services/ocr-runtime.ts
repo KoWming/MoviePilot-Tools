@@ -1,7 +1,13 @@
 // OCR 外置资源：WASM 运行时 + ONNX 模型（IndexedDB）
 // 扩展内只内置 ort.min.js + *.mjs 胶水；.wasm / common.onnx / charsets.json 由 zip 导入
 import { STORAGE_KEYS, storageGet, storageSet, storageRemove } from '../core/storage'
-import { importOcrModel, type OcrProfileId } from './ocr-models'
+import {
+  getActiveOcrModel,
+  getModelBytes,
+  getModelLabels,
+  importOcrModel,
+  type OcrProfileId,
+} from './ocr-models'
 
 const DB_NAME = 'mpt2-ocr-assets-v1'
 const DB_VERSION = 2
@@ -146,9 +152,8 @@ export async function getOcrRuntimeFile(name: string): Promise<ArrayBuffer | nul
 
 /** 按现有完整离线包结构导出：WASM + 当前启用 .onnx + charsets.json。 */
 export async function exportOcrOfflinePackZip(): Promise<ArrayBuffer | null> {
-  const active = await import('./ocr-models').then((m) => m.getActiveOcrModel())
+  const active = await getActiveOcrModel()
   if (!active) return null
-  const { getModelBytes, getModelLabels } = await import('./ocr-models')
   const [model, labels, runtimeKeys] = await Promise.all([
     getModelBytes(active.id),
     getModelLabels(active.id),

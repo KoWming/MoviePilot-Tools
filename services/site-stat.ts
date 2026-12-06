@@ -16,11 +16,19 @@ function asArray<T>(data: unknown): T[] {
 
 
 
-/** 各站点连接统计列表 */
+/** 各站点连接统计列表（当接口返回 success/fail 计数而无 succ_rate 时自动换算成功率） */
 export async function fetchConnectionStats(): Promise<SiteConnectionStat[]> {
   const res = await api.get<unknown>('/api/v1/site/statistic')
   if (!res.ok) return []
-  return asArray<SiteConnectionStat>(res.data).filter((x) => !!x?.domain)
+  return asArray<SiteConnectionStat>(res.data)
+    .filter((x) => !!x?.domain)
+    .map((item) => {
+      if (item.succ_rate != null) return item
+      const succ = typeof item.success === 'number' ? item.success : 0
+      const fail = typeof item.fail === 'number' ? item.fail : 0
+      const total = succ + fail
+      return total > 0 ? { ...item, succ_rate: succ / total } : item
+    })
 }
 
 /** 最新站点用户数据 */

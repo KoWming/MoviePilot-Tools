@@ -9,6 +9,8 @@ export const ALARM = {
   SITE_AUTO_OPEN: 'mp_site_auto_open',
   /** 自动打开站点后，延迟关闭标签页（一次性） */
   SITE_AUTO_OPEN_CLOSE: 'mp_site_auto_open_close',
+  /** 每日壁纸后台检查与自动更新 */
+  DAILY_WALLPAPER: 'mp_daily_wallpaper',
 } as const
 
 export type AlarmName = (typeof ALARM)[keyof typeof ALARM]

@@ -1,9 +1,19 @@
-// Cookie/UA 自动更新：读取浏览器各站点 Cookie/UA，同步（覆盖）到 MP 服务器站点配置
+// Cookie/UA 自动更新：读取浏览器各站点有效会话 Cookie/UA，同步到 MP 服务器站点配置
 // Cookie 和 UA 在每日首次运行及配置的固定间隔到期时更新。
 import { STORAGE_KEYS, storageGet, storageSet } from '../core/storage'
-import { fetchSites, updateSite } from './site-manage'
+import {
+  fetchSites,
+  hasCookieDiff,
+  hasUADiff,
+  isApiSite,
+  loadDisableState,
+  loadUpdateDisableState,
+  resolveEffectiveSiteBrowserCookie,
+  syncSiteToServer,
+} from './site-manage'
+import { loadCustomDomainAliases } from './site-domain-alias'
 import { ALARM, reconfigureAlarm } from '../core/alarms'
-import { hostnameOf } from '../utils/url'
+import { hasConfiguredCookieNameMatch, hasValidBrowserSession } from '../utils/cookie'
 
 export interface CookieUaConfig {
   /** 每日首次打开/扩展启动时自动更新（推荐） */
@@ -78,29 +88,46 @@ export async function markDailyCookieUaUpdated(): Promise<void> {
   await storageSet(STORAGE_KEYS.COOKIE_UA_LAST_DAILY, todayKey())
 }
 
-/** 读取某域下全部 Cookie，拼接为请求头格式字符串 */
-function readCookieString(domain: string): Promise<string> {
-  const host = hostnameOf(domain) || domain.replace(/^https?:\/\//, '').replace(/\/.*$/, '')
-  return new Promise((resolve) => {
-    chrome.cookies.getAll({ url: `https://${host}` }, (cookies) => {
-      resolve((cookies ?? []).map((c) => `${c.name}=${c.value}`).join('; '))
-    })
+let activeSyncTask: Promise<number> | null = null
+
+/** 立即同步：遍历站点，仅对存在有效浏览器登录会话且确有 CK/UA 差异的站点执行同步，返回更新数量 */
+export function syncCookieUa(_reason: 'daily' | 'interval' | 'manual' = 'manual'): Promise<number> {
+  if (activeSyncTask) return activeSyncTask
+  activeSyncTask = runSyncCookieUaOnce().finally(() => {
+    activeSyncTask = null
   })
+  return activeSyncTask
 }
 
-/** 立即同步：遍历站点，将浏览器 Cookie/UA 覆盖到服务器，返回更新数量 */
-export async function syncCookieUa(_reason: 'daily' | 'interval' | 'manual' = 'manual'): Promise<number> {
-  const sites = await fetchSites()
+async function runSyncCookieUaOnce(): Promise<number> {
+  const [sites, customAliases] = await Promise.all([fetchSites(), loadCustomDomainAliases()])
   const ua = globalThis.navigator?.userAgent ?? ''
   let updated = 0
+
   for (const site of sites) {
-    if (!site.domain) continue
-    // 跳过禁用 / API 站点
-    if (site.isDisabled || site.apikey || site.token) continue
-    const cookie = await readCookieString(site.domain)
+    if (!site.id || (!site.url && !site.domain)) continue
+    if (isApiSite(site)) continue
+
+    const [isDisabled, isUpdateDisabled] = await Promise.all([
+      loadDisableState(site),
+      loadUpdateDisableState(site),
+    ])
+    if (isDisabled || isUpdateDisabled) continue
+
+    const cookie = await resolveEffectiveSiteBrowserCookie(site, customAliases)
     if (!cookie) continue
-    if (cookie === site.cookie && (!ua || ua === site.ua)) continue
-    const result = await updateSite({ ...site, cookie, ua: ua || site.ua })
+    const hasAuth =
+      hasValidBrowserSession(cookie) || hasConfiguredCookieNameMatch(site.cookie, cookie)
+    if (!hasAuth) continue
+
+    const ckChanged = hasCookieDiff(site.cookie, cookie)
+    const uaChanged = hasUADiff(site.ua, ua, { isApi: false, serverCookie: site.cookie })
+    if (!ckChanged && !uaChanged) continue
+
+    const result = await syncSiteToServer(
+      { ...site, browserCookies: cookie },
+      { customAliases },
+    )
     if (result.ok) updated++
   }
   return updated

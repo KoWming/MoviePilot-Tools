@@ -1,6 +1,5 @@
 // 将页面 DOM 渲染并导出为 PNG 图片。
 // 隐私：emoji 覆盖；站点多时导出自动多列（最多 5 列）缩短高度
-import html2canvas from 'html2canvas'
 import { downloadDataUrl } from './file'
 
 export type ExportColumns = 1 | 2 | 3 | 4 | 5 | 'auto'
@@ -83,6 +82,7 @@ export async function exportElementAsImage(
     cloned.style.minHeight = 'auto'
     cloned.style.maxHeight = 'none'
 
+    const { default: html2canvas } = await import('html2canvas')
     const canvas = await html2canvas(cloned, {
       backgroundColor: '#ffffff',
       scale: 1.15,

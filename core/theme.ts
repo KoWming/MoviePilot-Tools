@@ -1,6 +1,9 @@
 // 主题管理：写入 data-theme、持久化、启动恢复、THEME_LIST 供 UI 消费
 // 自定义背景：配置 + 图片分离存储，支持模糊/透明度/URL/MP 壁纸/每日壁纸（仅浅色生效）
 import { reactive } from 'vue'
+import { ALARM, reconfigureAlarm } from './alarms'
+import { getActiveBaseUrl, getActiveToken } from './auth-session'
+import { bufToB64 } from './crypto'
 import { STORAGE_KEYS, storageGet, storageSet } from './storage'
 import { api } from './http'
 import { clearBackgroundAsset, getBackgroundAsset, saveBackgroundAsset } from './asset-repository'
@@ -60,9 +63,10 @@ function systemPref(): 'light' | 'dark' {
 }
 
 function setDomTheme(theme: 'light' | 'dark'): void {
+  themeState.resolved = theme
+  if (typeof document === 'undefined') return
   document.documentElement.dataset.theme = theme
   document.documentElement.classList.toggle('dark', theme === 'dark')
-  themeState.resolved = theme
 }
 
 function ensureAutoListener(): void {
@@ -93,7 +97,9 @@ export async function initTheme(): Promise<void> {
 }
 
 export function currentTheme(): string {
-  return themeState.resolved || document.documentElement.dataset.theme || 'light'
+  if (themeState.resolved) return themeState.resolved
+  if (typeof document !== 'undefined') return document.documentElement.dataset.theme || 'light'
+  return 'light'
 }
 
 // 自定义背景
@@ -112,6 +118,7 @@ function syncBgStateFromConfig(cfg: CustomBgConfig, image?: string): void {
 }
 
 function applyBackgroundDom(): void {
+  if (typeof document === 'undefined') return
   const active = isBgActive()
   const root = document.documentElement
   const body = document.body
@@ -164,13 +171,16 @@ export async function clearCustomBgImage(): Promise<void> {
   applyBackgroundDom()
 }
 
-/** 启动时加载新版背景配置与图片。 */
-export async function initBackground(): Promise<void> {
-  const cfg = await loadCustomBgConfig()
-  const image = await getCustomBgImage()
-
+/** 重新从本地存储同步背景配置与图片到当前窗口 DOM，不触发远端请求。 */
+export async function reloadBackgroundState(): Promise<void> {
+  const [cfg, image] = await Promise.all([loadCustomBgConfig(), getCustomBgImage()])
   syncBgStateFromConfig(cfg, image)
   applyBackgroundDom()
+}
+
+/** 启动时加载新版背景配置与图片。 */
+export async function initBackground(): Promise<void> {
+  await reloadBackgroundState()
 
   // 每日壁纸：打开 popup 时检查
   void maybeFetchDailyWallpaper(false)
@@ -196,25 +206,46 @@ export async function setBackground(dataUrl: string | null): Promise<boolean> {
 
 // 图片压缩与下载
 
-export function compressAndResizeImage(fileOrBlob: Blob): Promise<string> {
+function scaleImageDimensions(
+  width: number,
+  height: number,
+  maxDimension = 1000,
+): { width: number; height: number } {
+  if (width <= maxDimension && height <= maxDimension) return { width, height }
+  if (width > height) {
+    return { width: maxDimension, height: Math.round((height * maxDimension) / width) }
+  }
+  return { width: Math.round((width * maxDimension) / height), height: maxDimension }
+}
+
+export async function compressAndResizeImage(fileOrBlob: Blob): Promise<string> {
+  if (
+    (typeof document === 'undefined' || typeof Image === 'undefined') &&
+    typeof createImageBitmap === 'function' &&
+    typeof OffscreenCanvas !== 'undefined'
+  ) {
+    const bitmap = await createImageBitmap(fileOrBlob)
+    try {
+      const { width, height } = scaleImageDimensions(bitmap.width, bitmap.height)
+      const canvas = new OffscreenCanvas(width, height)
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('无法创建 OffscreenCanvas 上下文')
+      ctx.drawImage(bitmap, 0, 0, width, height)
+      const jpegBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 })
+      const bytes = new Uint8Array(await jpegBlob.arrayBuffer())
+      return `data:image/jpeg;base64,${bufToB64(bytes)}`
+    } finally {
+      bitmap.close?.()
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = (e) => {
       const img = new Image()
       img.onload = () => {
         const canvas = document.createElement('canvas')
-        let width = img.width
-        let height = img.height
-        const maxDimension = 1000
-        if (width > maxDimension || height > maxDimension) {
-          if (width > height) {
-            height = Math.round((height * maxDimension) / width)
-            width = maxDimension
-          } else {
-            width = Math.round((width * maxDimension) / height)
-            height = maxDimension
-          }
-        }
+        const { width, height } = scaleImageDimensions(img.width, img.height)
         canvas.width = width
         canvas.height = height
         const ctx = canvas.getContext('2d')
@@ -233,8 +264,51 @@ export function compressAndResizeImage(fileOrBlob: Blob): Promise<string> {
   })
 }
 
+/** 将壁纸相对路径或协议相对地址解析为浏览器可直接请求的完整 URL。 */
+export function resolveWallpaperUrl(rawUrl: string, baseUrl?: string | null): string {
+  const trimmed = String(rawUrl || '').trim()
+  if (!trimmed) return ''
+  if (/^(?:https?:|data:|blob:)/i.test(trimmed)) return trimmed
+  if (trimmed.startsWith('//')) {
+    try {
+      const protocol = baseUrl ? new URL(baseUrl).protocol : 'https:'
+      return `${protocol}${trimmed}`
+    } catch {
+      return `https:${trimmed}`
+    }
+  }
+  const base = String(baseUrl || '').trim()
+  if (!base) return trimmed
+  try {
+    return new URL(trimmed, base.endsWith('/') ? base : `${base}/`).toString()
+  } catch {
+    return trimmed
+  }
+}
+
+function isSameOriginUrl(targetUrl: string, baseUrl?: string | null): boolean {
+  if (!baseUrl) return false
+  try {
+    return new URL(targetUrl).origin === new URL(baseUrl).origin
+  } catch {
+    return false
+  }
+}
+
 export async function downloadAndCompressImage(url: string): Promise<string> {
-  const response = await fetch(url)
+  const baseUrl = await getActiveBaseUrl()
+  const resolvedUrl = resolveWallpaperUrl(url, baseUrl)
+  if (!resolvedUrl) throw new Error('图片地址无效')
+
+  const init: RequestInit = {}
+  if (isSameOriginUrl(resolvedUrl, baseUrl)) {
+    // 仅同源 MoviePilot 地址携带 Cookie 与 Bearer，支持受保护的图片代理且不向跨源外部图床泄露凭据。
+    init.credentials = 'include'
+    const token = await getActiveToken()
+    if (token) init.headers = { Authorization: `Bearer ${token}` }
+  }
+
+  const response = await fetch(resolvedUrl, init)
   if (!response.ok) throw new Error(`下载图片失败 (HTTP ${response.status})`)
   const blob = await response.blob()
   if (!blob.type.startsWith('image/')) throw new Error('获取的文件不是有效的图片格式')
@@ -243,33 +317,64 @@ export async function downloadAndCompressImage(url: string): Promise<string> {
 
 // MP 壁纸与每日壁纸
 
-function parseWallpaperList(data: unknown): string[] {
+const DAILY_WALLPAPER_CHECK_MINUTES = 60
+
+function isLikelyImageUrl(value: string): boolean {
+  return /^(?:https?:\/\/|\/\/|\/|data:image\/)/i.test(value)
+}
+
+/**
+ * 解析壁纸列表响应，同时支持裸数组（MoviePilot V2）与 `{ success, message, data }` 信封（MoviePilot V3）。
+ */
+export function parseWallpaperList(data: unknown): string[] {
   if (Array.isArray(data)) {
-    return data.filter((u): u is string => typeof u === 'string' && !!u)
+    return data.map((u) => (typeof u === 'string' ? u.trim() : '')).filter(Boolean)
   }
   if (data && typeof data === 'object') {
-    const d = data as { data?: unknown }
+    const d = data as { success?: unknown; data?: unknown }
+    if (d.success === false) return []
     if (Array.isArray(d.data)) {
-      return d.data.filter((u): u is string => typeof u === 'string' && !!u)
+      return d.data.map((u) => (typeof u === 'string' ? u.trim() : '')).filter(Boolean)
     }
   }
   return []
 }
 
-function parseWallpaperUrl(data: unknown): string {
-  if (typeof data === 'string') return data
+/**
+ * 解析单张每日壁纸地址：
+ * MoviePilot V3 统一响应信封中 `message` 默认为空字符串 `""`，实际地址在 `data` 字段；
+ * 仅当 `data` 未提供有效字符串且 `message` 本身为图片 URL 时才读取 `message`。
+ */
+export function parseWallpaperUrl(data: unknown): string {
+  if (typeof data === 'string') return data.trim()
   if (data && typeof data === 'object') {
-    const d = data as { message?: unknown; data?: unknown }
-    if (typeof d.message === 'string') return d.message
-    if (typeof d.data === 'string') return d.data
+    const d = data as { success?: unknown; message?: unknown; data?: unknown }
+    if (d.success === false) return ''
+    if (typeof d.data === 'string' && d.data.trim()) return d.data.trim()
+    if (typeof d.message === 'string') {
+      const msg = d.message.trim()
+      if (msg && isLikelyImageUrl(msg)) return msg
+    }
   }
   return ''
 }
 
+export function localDateKey(date = new Date()): string {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
 export async function fetchMpWallpapers(): Promise<string[]> {
-  const res = await api.get<unknown>('/api/v1/login/wallpapers')
+  const [res, baseUrl] = await Promise.all([
+    api.get<unknown>('/api/v1/login/wallpapers'),
+    getActiveBaseUrl(),
+  ])
   if (!res.ok) throw new Error(res.error || '获取壁纸失败')
   return parseWallpaperList(res.data)
+    .map((item) => resolveWallpaperUrl(item, baseUrl))
+    .filter(Boolean)
 }
 
 export async function applyImageAsBackground(
@@ -288,26 +393,38 @@ export async function isDailyWallpaperEnabled(): Promise<boolean> {
   return (await storageGet<boolean>(STORAGE_KEYS.DAILY_WALLPAPER_ENABLED)) === true
 }
 
+export async function syncDailyWallpaperAlarm(): Promise<void> {
+  if (typeof chrome === 'undefined' || !chrome.alarms) return
+  const enabled = await isDailyWallpaperEnabled()
+  await reconfigureAlarm(ALARM.DAILY_WALLPAPER, enabled, DAILY_WALLPAPER_CHECK_MINUTES)
+}
+
 export async function setDailyWallpaperEnabled(enabled: boolean): Promise<void> {
   await storageSet(STORAGE_KEYS.DAILY_WALLPAPER_ENABLED, enabled)
+  if (typeof chrome !== 'undefined' && chrome.alarms) {
+    await reconfigureAlarm(ALARM.DAILY_WALLPAPER, enabled, DAILY_WALLPAPER_CHECK_MINUTES)
+  }
 }
 
 async function markDailyWallpaperFetched(): Promise<void> {
-  const today = new Date().toISOString().slice(0, 10)
-  await storageSet(STORAGE_KEYS.LAST_DAILY_WALLPAPER_DATE, today)
+  await storageSet(STORAGE_KEYS.LAST_DAILY_WALLPAPER_DATE, localDateKey())
 }
 
 /** 获取并应用每日壁纸；quiet=true 时不抛错到 UI */
 export async function fetchDailyWallpaper(quiet = false): Promise<boolean> {
   try {
-    const res = await api.get<unknown>('/api/v1/login/wallpaper')
+    const [res, baseUrl] = await Promise.all([
+      api.get<unknown>('/api/v1/login/wallpaper'),
+      getActiveBaseUrl(),
+    ])
     if (!res.ok) {
       if (!quiet) throw new Error(res.error || '获取每日壁纸失败')
       return false
     }
-    const wallpaperUrl = parseWallpaperUrl(res.data)
+    const rawUrl = parseWallpaperUrl(res.data)
+    const wallpaperUrl = resolveWallpaperUrl(rawUrl, baseUrl)
     if (!wallpaperUrl) {
-      if (!quiet) throw new Error('未获取到每日壁纸')
+      if (!quiet) throw new Error('未获取到每日壁纸，请检查 MoviePilot 壁纸设置')
       return false
     }
     const base64 = await downloadAndCompressImage(wallpaperUrl)
@@ -324,7 +441,9 @@ export async function fetchDailyWallpaper(quiet = false): Promise<boolean> {
 export async function maybeFetchDailyWallpaper(force = false): Promise<void> {
   const enabled = await isDailyWallpaperEnabled()
   if (!enabled) return
-  const today = new Date().toISOString().slice(0, 10)
+  const baseUrl = await getActiveBaseUrl()
+  if (!baseUrl) return
+  const today = localDateKey()
   const last = (await storageGet<string>(STORAGE_KEYS.LAST_DAILY_WALLPAPER_DATE)) || ''
   if (!force && last === today) return
   await fetchDailyWallpaper(true)

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { setDomainCookies } from '../utils/cookie'
+import { buildBrowserCookieMap, setDomainCookies } from '../utils/cookie'
+import { hasCookieDiff, overwriteSiteCookie } from '../services/site-manage'
 
 function installCookieApi(initial: chrome.cookies.Cookie[] = []) {
   let cookies = [...initial]
@@ -176,5 +177,68 @@ describe('服务器 Cookie 覆盖浏览器', () => {
       ]),
     )
     expect(api.current().filter((cookie) => cookie.name === 'c_secure_pass')).toHaveLength(1)
+  })
+
+  it('overwriteSiteCookie 清理浏览器残留的多余旧鉴权 Cookie，使覆盖后重新检测零差异', async () => {
+    const api = installCookieApi([
+      {
+        domain: 'pt.dxj.example-pt.test',
+        expirationDate: 1786204418,
+        hostOnly: true,
+        httpOnly: false,
+        name: 'c_secure_uid',
+        path: '/',
+        sameSite: 'unspecified',
+        secure: true,
+        session: false,
+        storeId: '0',
+        value: 'old-uid',
+      },
+      {
+        domain: '.example-pt.test',
+        expirationDate: 1786204418,
+        hostOnly: false,
+        httpOnly: false,
+        name: 'remember_web_stale',
+        path: '/',
+        sameSite: 'unspecified',
+        secure: true,
+        session: false,
+        storeId: '0',
+        value: 'stale-remember-token',
+      },
+      {
+        domain: 'pt.dxj.example-pt.test',
+        expirationDate: 1786204418,
+        hostOnly: true,
+        httpOnly: false,
+        name: 'theme',
+        path: '/',
+        sameSite: 'unspecified',
+        secure: true,
+        session: false,
+        storeId: '0',
+        value: 'dark',
+      },
+    ])
+
+    const serverCookie = 'c_secure_uid=10086; c_secure_pass=server-pass'
+    const res = await overwriteSiteCookie({
+      id: 3,
+      name: '测试PT',
+      domain: 'example-pt.test',
+      url: 'https://pt.dxj.example-pt.test/',
+      cookie: serverCookie,
+    })
+
+    expect(res).toEqual({ ok: true, failed: [] })
+    const remaining = api.current()
+    expect(remaining.some((c) => c.name === 'remember_web_stale')).toBe(false)
+    expect(remaining.some((c) => c.name === 'theme' && c.value === 'dark')).toBe(true)
+
+    const mapAfter = buildBrowserCookieMap(remaining)
+    const rebuiltHeader = remaining.map((c) => `${c.name}=${c.value}`).join('; ')
+    expect(mapAfter.get('pt.dxj.example-pt.test')?.hasAuthSession).toBe(true)
+    expect(hasCookieDiff(serverCookie, rebuiltHeader)).toBe(false)
   })
 })

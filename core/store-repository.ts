@@ -1,4 +1,5 @@
 import { storage, type StorageItemKey } from 'wxt/storage'
+import { withCrossContextLock } from './cross-context-lock'
 import type {
   AssetsStoreV1,
   CacheEntry,
@@ -215,8 +216,11 @@ export class StoreRepository {
     await this.driver.set(key, next)
   }
 
-  private enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.writeQueue.then(task, task)
+  private enqueue<T>(task: () => Promise<T>, lockKey = 'repo'): Promise<T> {
+    const run = this.writeQueue.then(
+      () => withCrossContextLock(`mpt2-store:${lockKey}`, task),
+      () => withCrossContextLock(`mpt2-store:${lockKey}`, task),
+    )
     this.writeQueue = run.then(
       () => undefined,
       () => undefined,

@@ -3,11 +3,8 @@
 // - 点击后将当前详情页地址发送给后台脚本打开下载面板
 import { MSG, sendMessage } from '../core/bus'
 import { isExtensionContextError, isExtensionContextValid } from '../core/extension-context'
-import { STORAGE_KEYS, storageGet } from '../core/storage'
-import { getPublicStore, updatePublicStore } from '../core/store-repository'
-import { loadStoredSites } from '../services/site-manage'
-import { domainsMatch, loadCustomDomainAliases } from '../services/site-domain-alias'
-import { fetchSupportingFromBackground } from './site-supporting'
+import type { FloatPosition } from '../core/storage-contracts'
+import { domainsMatch } from '../utils/url'
 
 const CLS = {
   BTN: 'mp-ext-pt-float-btn',
@@ -20,9 +17,15 @@ const CLS = {
   READY: 'mp-ext-pt-float-ready',
 } as const
 
-type FloatPos = { top: number; left?: number; right?: number }
+type FloatPos = FloatPosition
+
+export interface InitPtFloatOptions {
+  supported?: boolean
+  initialPosition?: FloatPos | null
+}
 
 let ptFloatStopped = false
+let cachedInitialPos: FloatPos | null = null
 
 function stopPtFloat(): void {
   ptFloatStopped = true
@@ -39,97 +42,13 @@ function runPtFloatTask(task: () => Promise<unknown>): void {
   })
 }
 
-function positionOrigin(): string {
-  return location.hostname.toLowerCase()
-}
-
 async function loadFloatPosition(): Promise<FloatPos | null> {
-  return ((await getPublicStore()).ui?.floatPositions?.[positionOrigin()] as FloatPos) || null
+  return cachedInitialPos
 }
 
 async function saveFloatPosition(position: FloatPos): Promise<void> {
-  await updatePublicStore((draft) => {
-    draft.ui = {
-      ...(draft.ui || {}),
-      floatPositions: { ...(draft.ui?.floatPositions || {}), [positionOrigin()]: position },
-    }
-  })
-}
-
-async function isTorrentDetailDownloadEnabled(): Promise<boolean> {
-  try {
-    // 配置缺失时默认启用种子详情页下载按钮。
-    const cfg = await storageGet<{ torrentDetailDownloadEnabled?: boolean }>(
-      STORAGE_KEYS.WEB_EMBED_FEATURES,
-    )
-    return cfg?.torrentDetailDownloadEnabled !== false
-  } catch {
-    return true
-  }
-}
-
-function matchesAllowed(hostname: string, allow: string[]): boolean {
-  const h = hostname.toLowerCase()
-  return allow.some((d) => {
-    const domain = d.toLowerCase()
-    return h === domain || h.endsWith('.' + domain)
-  })
-}
-
-async function getAllowedDomains(): Promise<string[]> {
-  const [sites, supporting, aliases] = await Promise.all([
-    loadStoredSites(),
-    fetchSupportingFromBackground(),
-    loadCustomDomainAliases(),
-  ])
-  if (!Array.isArray(sites) || !sites.length) return []
-  const set = new Set<string>()
-  for (const s of sites) {
-    const d = (s.domain || '').toLowerCase().replace(/^\./, '')
-    if (d) set.add(d)
-    try {
-      if (s.url) {
-        const host = new URL(s.url).hostname.toLowerCase()
-        if (host) set.add(host)
-      }
-    } catch {
-      /* 配置 URL 无法解析时保留站点 `domain` 与 Supporting 别名结果。 */
-    }
-
-    const identity = Object.values(supporting).find((item) =>
-      [s.domain, s.url || ''].some((value) => value && domainsMatch(value, item.domain || item.url || '')),
-    )
-    if (identity) {
-      const identityId = identity.id == null ? '' : String(identity.id)
-      const identityName = identity.name?.trim().toLowerCase() || ''
-      for (const item of Object.values(supporting)) {
-        const sameId = identityId && item.id != null && String(item.id) === identityId
-        const sameName = identityName && item.name?.trim().toLowerCase() === identityName
-        if (sameId || sameName) {
-          const host = (item.domain || '').toLowerCase().replace(/^\./, '')
-          if (host) set.add(host)
-        }
-      }
-    }
-  }
-  for (const alias of aliases) {
-    if (sites.some((site) => String(site.id) === String(alias.siteId))) set.add(alias.domain)
-  }
-  return Array.from(set)
-}
-
-async function isSupportedSite(): Promise<boolean> {
-  try {
-    const host = location.hostname.toLowerCase()
-    const allow = await getAllowedDomains()
-    if (!allow.length) {
-      // 无缓存时放宽：只要像详情页就显示（避免未打开过扩展时按钮永远不出现）
-      return true
-    }
-    return matchesAllowed(host, allow)
-  } catch {
-    return false
-  }
+  cachedInitialPos = position
+  await sendMessage(MSG.PT_FLOAT_SAVE_POS, position)
 }
 
 function isTorrentDetailPage(): boolean {
@@ -157,9 +76,29 @@ function isTorrentDetailPage(): boolean {
   }
 }
 
-function extractPageTitle(): string {
+export interface PageTorrentMeta {
+  title: string
+  enclosure?: string
+  description?: string
+}
+
+function extractPageTorrentId(pageUrl: string): string {
   try {
-    const pageTitle = document.title
+    const u = new URL(pageUrl)
+    for (const key of ['torrentid', 'torrent_id', 'id', 'tid']) {
+      const val = u.searchParams.get(key)?.trim()
+      if (val) return val
+    }
+    const m = u.pathname.match(/(?:torrents?|details?|view)[/-](\d+)(?:[/?#.]|$)/i)
+    return m?.[1] || ''
+  } catch {
+    return ''
+  }
+}
+
+function extractPageTitleFromDoc(doc: Document, pageUrl: string): string {
+  try {
+    const pageTitle = doc.title
     if (pageTitle && pageTitle.trim() && !pageTitle.includes('404') && !pageTitle.includes('Not Found')) {
       const cleanTitle = pageTitle
         .replace(/\s*-\s*[^-]+$/, '')
@@ -170,30 +109,130 @@ function extractPageTitle(): string {
     }
 
     const titleSelectors = [
+      'h1#top',
       'h1.title',
       'h1',
-      '.title',
       '.torrent-title',
+      '.detail-title',
       '.movie-title',
       '#title',
-      '.detail-title',
       '.content-title',
     ]
     for (const selector of titleSelectors) {
-      const element = document.querySelector(selector)
+      const element = doc.querySelector(selector)
       if (element?.textContent) {
         const title = element.textContent.trim()
         if (title && title.length > 3) return title
       }
     }
 
-    const urlParams = new URLSearchParams(location.search)
+    const urlParams = new URLSearchParams(new URL(pageUrl).search)
     const titleParam = urlParams.get('title') || urlParams.get('name')
     if (titleParam) return decodeURIComponent(titleParam).trim()
 
     return pageTitle || '未知种子'
   } catch {
-    return document.title || '未知种子'
+    return doc.title || '未知种子'
+  }
+}
+
+function extractPageEnclosureFromDoc(doc: Document, pageUrl: string): string | undefined {
+  let pageHost = ''
+  try {
+    pageHost = new URL(pageUrl).hostname
+  } catch {
+    return undefined
+  }
+  const targetId = extractPageTorrentId(pageUrl)
+  const anchors = Array.from(doc.querySelectorAll('a[href]')) as HTMLAnchorElement[]
+
+  let bestUrl = ''
+  let bestScore = 0
+
+  for (const anchor of anchors) {
+    const rawHref = (anchor.getAttribute('href') || '').trim()
+    if (!rawHref || rawHref.startsWith('#') || /^javascript:/i.test(rawHref)) continue
+
+    if (/^magnet:\?xt=urn:btih:/i.test(rawHref)) {
+      if (85 > bestScore) {
+        bestScore = 85
+        bestUrl = rawHref
+      }
+      continue
+    }
+
+    let resolved: URL
+    try {
+      resolved = new URL(rawHref, pageUrl)
+    } catch {
+      continue
+    }
+    if (!/^https?:$/i.test(resolved.protocol)) continue
+    if (pageHost && !domainsMatch(resolved.hostname, pageHost)) continue
+
+    const pathLower = resolved.pathname.toLowerCase()
+    const searchLower = resolved.search.toLowerCase()
+    if (
+      /(?:subtitles?|downloadsubs|subs\.php|viewnfo|filelist|bookmark|thanks|comment|report|upload)/i.test(
+        pathLower,
+      )
+    ) {
+      continue
+    }
+    if (resolved.searchParams.get('type')?.toLowerCase() === 'zip') continue
+
+    const isDownloadPhp = /(?:^|\/)(?:download|dl)\.php$/i.test(pathLower)
+    const isTorrentDownloadPath = /(?:\/torrents?\/download\/|\/download\/\d+)/i.test(pathLower)
+    const isActionDownload =
+      resolved.searchParams.get('action')?.toLowerCase() === 'download'
+    const isDotTorrent = /\.torrent$/i.test(pathLower)
+
+    if (!isDownloadPhp && !isTorrentDownloadPath && !isActionDownload && !isDotTorrent) {
+      continue
+    }
+
+    const linkId = extractPageTorrentId(resolved.toString())
+    // 页面存在目标种子 ID 且候选链接显式指向其他种子 ID 时跳过，避免误选侧栏推荐种子
+    if (targetId && linkId && linkId !== targetId) continue
+
+    let score = 50
+    if (targetId && linkId === targetId) score += 40
+    if (isDownloadPhp || isTorrentDownloadPath || isActionDownload) score += 15
+    if (/(?:passkey|downhash|sign|token|authkey)=/i.test(searchLower)) score += 15
+    const text = `${anchor.textContent || ''} ${anchor.title || ''}`
+    if (/(?:下载种子|種子下載|download\s*torrent|\.torrent)/i.test(text)) score += 10
+
+    if (score > bestScore) {
+      bestScore = score
+      bestUrl = resolved.toString()
+    }
+  }
+
+  return bestUrl || undefined
+}
+
+function extractPageSubtitleFromDoc(doc: Document): string | undefined {
+  const rows = Array.from(doc.querySelectorAll('tr'))
+  for (const row of rows) {
+    const cells = row.querySelectorAll('td, th')
+    if (cells.length < 2) continue
+    const label = (cells[0].textContent || '').replace(/\s+/g, ' ').trim()
+    if (/^(?:副标题|副標題|small\s*description|subtitle)$/i.test(label)) {
+      const value = (cells[1].textContent || '').replace(/\s+/g, ' ').trim()
+      if (value) return value.slice(0, 200)
+    }
+  }
+  return undefined
+}
+
+export function extractPageTorrentMeta(
+  doc: Document = document,
+  pageUrl: string = location.href,
+): PageTorrentMeta {
+  return {
+    title: extractPageTitleFromDoc(doc, pageUrl),
+    enclosure: extractPageEnclosureFromDoc(doc, pageUrl),
+    description: extractPageSubtitleFromDoc(doc),
   }
 }
 
@@ -417,12 +456,14 @@ function createButton(): void {
     btn.classList.add(CLS.LOADING_ACTIVE)
     tips.textContent = '正在打开下载...'
 
-    const pageTitle = extractPageTitle()
+    const meta = extractPageTorrentMeta()
     runPtFloatTask(async () => {
       try {
         const result = await sendMessage<{ success?: boolean; error?: string }>(MSG.PT_OPEN_DOWNLOAD, {
           url: location.href,
-          title: pageTitle,
+          title: meta.title,
+          enclosure: meta.enclosure,
+          description: meta.description,
         })
         if (result?.success === false) console.warn('[MP] 打开下载面板失败', result.error)
       } finally {
@@ -493,32 +534,30 @@ function createButton(): void {
   })
 }
 
-async function init(): Promise<void> {
+async function init(options?: InitPtFloatOptions): Promise<void> {
   if (ptFloatStopped || !isExtensionContextValid()) {
     stopPtFloat()
     return
   }
-  if (!(await isTorrentDetailDownloadEnabled())) return
+  if (options?.supported === false) return
   if (!isTorrentDetailPage()) return
-  if (!(await isSupportedSite())) return
-  if (ptFloatStopped || !isExtensionContextValid()) {
-    stopPtFloat()
-    return
+  if (options?.initialPosition !== undefined) {
+    cachedInitialPos = options.initialPosition
   }
   injectStyle()
   createButton()
 }
 
-export function initPtFloat(): void {
+export function initPtFloat(options?: InitPtFloatOptions): void {
   if (window.self !== window.top) return
   if (document.body) {
-    runPtFloatTask(init)
+    runPtFloatTask(() => init(options))
     return
   }
   const observer = new MutationObserver((_, obs) => {
     if (document.body) {
       obs.disconnect()
-      runPtFloatTask(init)
+      runPtFloatTask(() => init(options))
     }
   })
   observer.observe(document.documentElement, { childList: true, subtree: true })
@@ -526,7 +565,7 @@ export function initPtFloat(): void {
     'DOMContentLoaded',
     () => {
       observer.disconnect()
-      runPtFloatTask(init)
+      runPtFloatTask(() => init(options))
     },
     { once: true },
   )

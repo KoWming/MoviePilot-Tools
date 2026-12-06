@@ -21,6 +21,24 @@ export const MSG = {
   CAPTCHA_RECOGNIZE: 'CAPTCHA_RECOGNIZE',
   /** content → background：读取站点适配数据，避免 HTTPS 页面直连 HTTP MoviePilot */
   SITE_SUPPORTING_GET: 'SITE_SUPPORTING_GET',
+  /** content → background：判定当前页面是否处于已配置关联站点作用范围 */
+  SITE_SCOPE_CHECK: 'SITE_SCOPE_CHECK',
+  /** content → background：顶层页面初始化一次性拉取非敏感配置与匹配状态 */
+  CONTENT_BOOTSTRAP: 'CONTENT_BOOTSTRAP',
+  /** content → background：保存当前站点悬浮球坐标 */
+  PT_FLOAT_SAVE_POS: 'PT_FLOAT_SAVE_POS',
+  /** content → background：按可信来源标签页实时计算一次性 TOTP 验证码 */
+  TOTP_GENERATE_FOR_TAB: 'TOTP_GENERATE_FOR_TAB',
+  /** content → background：更新验证码纠错词表 */
+  CAPTCHA_UPSERT_CORRECTION: 'CAPTCHA_UPSERT_CORRECTION',
+  /** content → background：在后台会话内存暂存待确认登录凭据 */
+  PT_STAGE_PENDING_CRED: 'PT_STAGE_PENDING_CRED',
+  /** content → background：登录完成后检查是否需要提示保存或更新凭据 */
+  PT_CHECK_PENDING_CRED: 'PT_CHECK_PENDING_CRED',
+  /** content → background：确认将后台暂存凭据写入凭据库 */
+  PT_CONFIRM_PENDING_CRED: 'PT_CONFIRM_PENDING_CRED',
+  /** content → background：清理当前标签页暂存凭据 */
+  PT_CLEAR_PENDING_CRED: 'PT_CLEAR_PENDING_CRED',
   /** 预留的桥接兼容消息；当前 iframe 握手使用 `MP_IFRAME_NEED_*`，在外部兼容检查完成前保留。 */
   MP_BRIDGE_READY: 'MP_BRIDGE_READY',
   FILL_CREDENTIAL: 'FILL_CREDENTIAL',

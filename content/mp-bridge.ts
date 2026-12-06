@@ -8,6 +8,7 @@ import {
   getPluginEmbedParam,
   isPluginEmbedCandidate as isPluginEmbedCandidateUrl,
 } from '../core/plugin-embed'
+import { findLoginCredentialFields, findTotpTarget } from './auto-fill-matcher'
 
 interface FillPayload {
   username?: string
@@ -16,62 +17,88 @@ interface FillPayload {
 }
 
 export function initMpBridge(): void {
-  addRuntimeMessageListener((msg, _sender, sendResponse) => {
-    if (msg?.type === MSG.FILL_CREDENTIAL) {
-      fillCredential(msg.payload as FillPayload)
-      sendResponse({ ok: true })
-      return true
-    }
-    if (msg?.type === MSG.FILL_TOTP) {
-      fillTotp((msg.payload as FillPayload)?.code)
-      sendResponse({ ok: true })
-      return true
-    }
-    return false
-  })
+  if (!isInIframe()) {
+    addRuntimeMessageListener((msg, _sender, sendResponse) => {
+      if (msg?.type === MSG.FILL_CREDENTIAL) {
+        fillCredential(msg.payload as FillPayload)
+        sendResponse({ ok: true })
+        return true
+      }
+      if (msg?.type === MSG.FILL_TOTP) {
+        fillTotp((msg.payload as FillPayload)?.code)
+        sendResponse({ ok: true })
+        return true
+      }
+      return false
+    })
+  }
   // 再保险：DOM 就绪后再次建立不透明嵌入底色（document_start 可能已跑过）
   tryEarlyMpEmbedGlass()
   initPluginEmbed()
 }
 
-/** document_start 尽早建立不透明底色，避免 MP 启动层短暂透出父窗口。 */
+let initialTrustedEmbedUrl = ''
+
+function captureInitialTrustedEmbedUrl(): void {
+  if (initialTrustedEmbedUrl) return
+  if (isPluginEmbedCandidateUrl(location.href, isInIframe())) {
+    initialTrustedEmbedUrl = location.href
+  }
+}
+
+export function resolveEarlyEmbedBgColor(urlValue: string): string {
+  return getPluginEmbedParam(urlValue, 'theme') === 'dark' ? '#121212' : '#f4f7fb'
+}
+
+/** document_start 尽早建立不透明底色，避免 MP 启动层短暂透出父窗口或暗色主题闪白。 */
 export function tryEarlyMpEmbedGlass(): void {
   try {
-    if (!isPluginEmbedCandidate()) return
+    captureInitialTrustedEmbedUrl()
+    const sourceUrl = resolveTrustedEmbedSourceUrl()
+    if (!sourceUrl) return
+    const bgColor = resolveEarlyEmbedBgColor(sourceUrl)
     const root = document.documentElement
-    root.style.setProperty('background', '#f4f7fb', 'important')
-    root.style.setProperty('background-color', '#f4f7fb', 'important')
-    root.style.setProperty('--initial-loader-bg', '#f4f7fb')
+    root.style.setProperty('background', bgColor, 'important')
+    root.style.setProperty('background-color', bgColor, 'important')
+    root.style.setProperty('--initial-loader-bg', bgColor)
   } catch {
     /* 初始底色设置失败时保留页面原始样式，不阻断嵌入页加载。 */
   }
 }
 
+function setNativeInputValue(input: HTMLInputElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+  if (setter) setter.call(input, value)
+  else input.value = value
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+  input.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
 function fillCredential(p: FillPayload): void {
   if (!p) return
-  const u = document.querySelector<HTMLInputElement>(
-    'input[type="text"], input[type="email"], input[name*="user" i], input[id*="user" i]',
-  )
-  const pw = document.querySelector<HTMLInputElement>('input[type="password"]')
-  if (u && p.username) {
-    u.value = p.username
-    u.dispatchEvent(new Event('input', { bubbles: true }))
+  const { userInput, pwInput } = findLoginCredentialFields()
+  if (userInput && p.username) {
+    setNativeInputValue(userInput, p.username)
   }
-  if (pw && p.password) {
-    pw.value = p.password
-    pw.dispatchEvent(new Event('input', { bubbles: true }))
+  if (pwInput && p.password) {
+    setNativeInputValue(pwInput, p.password)
   }
 }
 
 function fillTotp(code?: string): void {
   if (!code) return
-  const inp = document.querySelector<HTMLInputElement>(
-    'input[name*="totp" i], input[id*="totp" i], input[inputmode="numeric"][maxlength="6"]',
-  )
-  if (inp) {
-    inp.value = code
-    inp.dispatchEvent(new Event('input', { bubbles: true }))
+  const target = findTotpTarget()
+  if (!target) return
+  if (Array.isArray(target)) {
+    target.forEach((inp, idx) => {
+      setNativeInputValue(inp, code[idx] || '')
+      inp.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: code[idx] || '' }))
+    })
+    target[target.length - 1]?.focus()
+    return
   }
+  setNativeInputValue(target, code)
+  target.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }))
 }
 
 // 插件管理 iframe 内嵌处理
@@ -98,12 +125,21 @@ function getExtensionOrigin(): string {
   }
 }
 
+function resolveTrustedEmbedSourceUrl(): string {
+  if (isPluginEmbedCandidateUrl(location.href, isInIframe())) {
+    initialTrustedEmbedUrl = location.href
+    return location.href
+  }
+  return isInIframe() ? initialTrustedEmbedUrl : ''
+}
+
 function getEmbedNonce(): string {
-  return getPluginEmbedNonce(location.href)
+  const src = resolveTrustedEmbedSourceUrl()
+  return src ? getPluginEmbedNonce(src) : ''
 }
 
 function isPluginEmbedCandidate(): boolean {
-  return isPluginEmbedCandidateUrl(location.href, isInIframe())
+  return !!resolveTrustedEmbedSourceUrl()
 }
 
 function isTrustedPluginEmbed(): boolean {
@@ -126,15 +162,50 @@ let themeObserver: MutationObserver | null = null
 let appearanceSignature = ''
 
 function getQueryParam(name: string): string | null {
-  return getPluginEmbedParam(location.href, name)
+  const src = resolveTrustedEmbedSourceUrl() || location.href
+  return getPluginEmbedParam(src, name)
+}
+
+const VUETIFY_THEME_CLASSES = [
+  'v-theme--light',
+  'v-theme--dark',
+  'v-theme--glass',
+  'v-theme--transparent',
+  'v-theme--purple',
+] as const
+
+/**
+ * 在当前 iframe 窗口内存态覆盖 MoviePilot-Frontend V3 的布局与外壳主题（不写 localStorage，不污染外部 Web 端）：
+ * 强制使用 `vertical` 布局以保留插件页顶部的「已安装 / 插件市场」动态标签栏，并关闭 `glass` 背板渲染。
+ */
+function syncEmbedHostCustomizer(theme: 'light' | 'dark'): void {
+  try {
+    let saved: Record<string, unknown> = {}
+    try {
+      const raw = localStorage.getItem('moviepilot-theme-customizer')
+      const parsed: unknown = raw ? JSON.parse(raw) : null
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        saved = parsed as Record<string, unknown>
+      }
+    } catch {
+      saved = {}
+    }
+    window.dispatchEvent(
+      new CustomEvent('moviepilot-theme-customizer-change', {
+        detail: { ...saved, layout: 'vertical', theme },
+      }),
+    )
+  } catch {
+    /* 宿主未监听主题定制事件时忽略。 */
+  }
 }
 
 /** 只校正布局壳主题类，禁止全树翻转 .v-theme--*（会打坏 Page/Config 表单控件） */
 function correctVuetifyThemes(): void {
   try {
     const wantDark = currentTheme === 'dark'
-    const from = wantDark ? 'v-theme--light' : 'v-theme--dark'
     const to = wantDark ? 'v-theme--dark' : 'v-theme--light'
+    const removeList = VUETIFY_THEME_CLASSES.filter((cls) => cls !== to)
     // 仅触碰页面骨架节点，绝不 querySelectorAll 深层组件
     const shells: Array<Element | null> = [
       document.documentElement,
@@ -147,8 +218,9 @@ function correctVuetifyThemes(): void {
     ]
     for (const el of shells) {
       if (!el) continue
-      if (el.classList.contains(from)) {
-        el.classList.remove(from)
+      const hasNonTarget = removeList.some((cls) => el.classList.contains(cls))
+      if (hasNonTarget || el === document.querySelector('.v-application')) {
+        el.classList.remove(...removeList)
         el.classList.add(to)
       }
     }
@@ -184,13 +256,27 @@ function startThemeObserver(): void {
       const root = document.documentElement
       if (currentTheme === 'dark' && root.getAttribute('data-theme') !== 'dark') {
         root.setAttribute('data-theme', 'dark')
-        root.classList.remove('v-theme--light', 'theme-light')
+        root.setAttribute('data-theme-preference', 'dark')
+        root.classList.remove(
+          'v-theme--light',
+          'v-theme--glass',
+          'v-theme--transparent',
+          'v-theme--purple',
+          'theme-light',
+        )
         root.classList.add('v-theme--dark', 'theme-dark')
         root.style.colorScheme = 'dark'
         correctVuetifyThemes()
       } else if (currentTheme === 'light' && root.getAttribute('data-theme') !== 'light') {
         root.setAttribute('data-theme', 'light')
-        root.classList.remove('v-theme--dark', 'theme-dark')
+        root.setAttribute('data-theme-preference', 'light')
+        root.classList.remove(
+          'v-theme--dark',
+          'v-theme--glass',
+          'v-theme--transparent',
+          'v-theme--purple',
+          'theme-dark',
+        )
         root.classList.add('v-theme--light', 'theme-light')
         root.style.colorScheme = 'light'
         correctVuetifyThemes()
@@ -215,22 +301,51 @@ function applyTheme(theme: 'light' | 'dark'): void {
     const root = document.documentElement
     const body = document.body
     if (theme === 'dark') {
-      root.classList.remove('v-theme--light', 'theme-light')
+      root.classList.remove(
+        'v-theme--light',
+        'v-theme--glass',
+        'v-theme--transparent',
+        'v-theme--purple',
+        'theme-light',
+      )
       root.classList.add('v-theme--dark', 'theme-dark')
       root.setAttribute('data-theme', 'dark')
+      root.setAttribute('data-theme-preference', 'dark')
       root.style.colorScheme = 'dark'
-      body?.classList.remove('v-theme--light', 'theme-light')
+      body?.classList.remove(
+        'v-theme--light',
+        'v-theme--glass',
+        'v-theme--transparent',
+        'v-theme--purple',
+        'theme-light',
+      )
       body?.classList.add('v-theme--dark', 'theme-dark')
       body?.setAttribute('data-theme', 'dark')
+      body?.setAttribute('data-theme-preference', 'dark')
     } else {
-      root.classList.remove('v-theme--dark', 'theme-dark')
+      root.classList.remove(
+        'v-theme--dark',
+        'v-theme--glass',
+        'v-theme--transparent',
+        'v-theme--purple',
+        'theme-dark',
+      )
       root.classList.add('v-theme--light', 'theme-light')
       root.setAttribute('data-theme', 'light')
+      root.setAttribute('data-theme-preference', 'light')
       root.style.colorScheme = 'light'
-      body?.classList.remove('v-theme--dark', 'theme-dark')
+      body?.classList.remove(
+        'v-theme--dark',
+        'v-theme--glass',
+        'v-theme--transparent',
+        'v-theme--purple',
+        'theme-dark',
+      )
       body?.classList.add('v-theme--light', 'theme-light')
       body?.setAttribute('data-theme', 'light')
+      body?.setAttribute('data-theme-preference', 'light')
     }
+    syncEmbedHostCustomizer(theme)
     correctVuetifyThemes()
     ensureStyleAtBottom()
   } catch {
@@ -271,7 +386,14 @@ function applyMinimalUI(): void {
       }
 `
     style.textContent = `
-      .theme-navbar-row, .v-layout .d-flex.h-14.align-center.mx-1 { display: none !important; }
+      .theme-navbar-row,
+      .theme-horizontal-nav,
+      aside.layout-vertical-nav,
+      .app-wrapper > .background-container,
+      .glass-fixed-shell-backplate,
+      .system-update-prompt,
+      .v-layout .d-flex.h-14.align-center.mx-1 { display: none !important; }
+      .layout-wrapper .layout-content-wrapper { padding-inline-start: 0 !important; }
       .v-layout .main-content-wrapper { padding-top: 0 !important; }
       .footer-nav-container { display: none !important; }
       footer.layout-footer,
@@ -506,7 +628,19 @@ function cleanupEmbedAppearance(): void {
 const INJECTED_MARK = 'mp_tool_injected' // 记录本次注入的 token，关闭时仅清理自己写入的登录态
 const RELOAD_MARK = 'mp_tool_reloading' // 区分「注入触发的 reload」与「真实关闭」
 
-// 把父窗口传来的 mp_token + 用户档案写入 MP 页 localStorage（auth/user 两个 store），实现自动登录
+// 把父窗口传来的 mp_token + 用户档案写入 MP 页 localStorage（auth/user 两个 store），
+// 并请求同源 /api/v1/user/current 刷新 V3 资源 Cookie，再恢复插件嵌入路由。
+function reloadOrRestoreEmbedEntry(): void {
+  sessionStorage.setItem(RELOAD_MARK, '1')
+  if (isPluginEmbedCandidateUrl(location.href, isInIframe())) {
+    window.location.reload()
+  } else if (initialTrustedEmbedUrl) {
+    window.location.replace(initialTrustedEmbedUrl)
+  } else {
+    window.location.reload()
+  }
+}
+
 function applyAuthPayload(token: string, user: Record<string, unknown> | null): boolean {
   try {
     const cur = (() => {
@@ -516,7 +650,9 @@ function applyAuthPayload(token: string, user: Record<string, unknown> | null): 
         return null
       }
     })()
-    if (cur === token) return true // 已注入，当前页面不会再因鉴权刷新
+    if (cur === token && isPluginEmbedCandidateUrl(location.href, isInIframe())) {
+      return true // 已注入且位于插件嵌入路由，无需重复刷新
+    }
     localStorage.setItem('auth', JSON.stringify({ token, remember: true, originalPath: null }))
     const persistUser = (p: Record<string, unknown>) => {
       localStorage.setItem('user', JSON.stringify({
@@ -529,28 +665,32 @@ function applyAuthPayload(token: string, user: Record<string, unknown> | null): 
         wizard: false,
       }))
     }
-    // 标记本次注入，便于关闭时只清理扩展写入的登录态（不误清用户真实手动登录）
-    localStorage.setItem(INJECTED_MARK, token)
     if (user && user.userName) {
       persistUser(user)
-      sessionStorage.setItem(RELOAD_MARK, '1')
-      window.location.reload()
-      return false
-    } else {
-      // 兜底：用 Bearer 拉当前用户档案（同源 /api/v1/user/current）
-      fetch('/api/v1/user/current', { headers: { Authorization: `Bearer ${token}` } })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((info) => {
-          if (info) persistUser(info as Record<string, unknown>)
-          sessionStorage.setItem(RELOAD_MARK, '1')
-          window.location.reload()
-        })
-        .catch(() => {
-          sessionStorage.setItem(RELOAD_MARK, '1')
-          window.location.reload()
-        })
-      return false
     }
+    // 标记本次注入，便于关闭时只清理扩展写入的登录态（不误清用户真实手动登录）
+    localStorage.setItem(INJECTED_MARK, token)
+    // 同源调用 /api/v1/user/current：既补齐用户资料，又让 V3 后端种下受保护图片代理所需的资源 Cookie
+    fetch('/api/v1/user/current', {
+      headers: { Authorization: `Bearer ${token}` },
+      credentials: 'include',
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        if (!user?.userName && body && typeof body === 'object') {
+          const obj = body as Record<string, unknown>
+          const inner =
+            obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+              ? (obj.data as Record<string, unknown>)
+              : obj
+          if (inner.name || inner.userName) persistUser(inner)
+        }
+        reloadOrRestoreEmbedEntry()
+      })
+      .catch(() => {
+        reloadOrRestoreEmbedEntry()
+      })
+    return false
   } catch {
     return true
   }
@@ -683,9 +823,14 @@ function initPluginEmbed(): void {
     startThemeObserver()
     watchPluginIframes()
     registerUnloadCleanup()
-    // 前端 Widget 可能晚于 bridge 挂载，延迟再藏一次悬浮助手
-    window.setTimeout(() => hideAgentAssistantInEmbed(), 500)
-    window.setTimeout(() => hideAgentAssistantInEmbed(), 2000)
+    // 前端组件与布局可能晚于桥接脚本挂载，延迟再次同步主题定制器与隐藏悬浮助手
+    const resyncMountedShell = () => {
+      syncEmbedHostCustomizer(currentTheme)
+      correctVuetifyThemes()
+      hideAgentAssistantInEmbed()
+    }
+    window.setTimeout(resyncMountedShell, 500)
+    window.setTimeout(resyncMountedShell, 2000)
   }
 
   window.addEventListener('message', (event: MessageEvent) => {

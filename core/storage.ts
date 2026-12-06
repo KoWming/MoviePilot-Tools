@@ -22,9 +22,12 @@ export const STORAGE_KEYS = {
   EXTENSION_LATEST_CACHE: 'virtual:cache.extensionLatest',
 } as const
 
-type VirtualKey = (typeof STORAGE_KEYS)[keyof typeof STORAGE_KEYS]
+type VirtualKey = (typeof STORAGE_KEYS)[keyof STORAGE_KEYS_TYPE]
+type STORAGE_KEYS_TYPE = typeof STORAGE_KEYS
 type AppStorageKey = StorageItemKey | VirtualKey
 type Path = readonly string[]
+
+const FAVICON_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 const PUBLIC_PATHS: Partial<Record<VirtualKey, Path>> = {
   [STORAGE_KEYS.THEME]: ['ui', 'theme'], [STORAGE_KEYS.CUSTOM_BG_CONFIG]: ['settings', 'customBackground'],
@@ -32,7 +35,7 @@ const PUBLIC_PATHS: Partial<Record<VirtualKey, Path>> = {
   [STORAGE_KEYS.LAST_DAILY_WALLPAPER_DATE]: ['settings', 'lastDailyWallpaperDate'],
   [STORAGE_KEYS.SITE_FILTERS]: ['settings', 'siteFilters'], [STORAGE_KEYS.SITE_PRIVACY_MODE]: ['settings', 'sitePrivacyMode'],
   [STORAGE_KEYS.SITE_BLACKLIST]: ['sites', 'blacklist'],
-  [STORAGE_KEYS.SITE_FAVICON_CACHE]: ['settings', 'siteFaviconCache'], [STORAGE_KEYS.OCR_CORRECTIONS]: ['ocr', 'corrections'],
+  [STORAGE_KEYS.OCR_CORRECTIONS]: ['ocr', 'corrections'],
   [STORAGE_KEYS.OCR_MODELS]: ['settings', 'ocrModels'], [STORAGE_KEYS.OCR_RUNTIME_META]: ['settings', 'ocrRuntimeMeta'],
   [STORAGE_KEYS.OCR_LOCAL_ENABLED]: ['settings', 'ocrLocalEnabled'], [STORAGE_KEYS.MP_BACKUP_CONFIG]: ['backup', 'mp'],
   [STORAGE_KEYS.COOKIE_UA_CONFIG]: ['settings', 'cookieUaConfig'],
@@ -41,14 +44,28 @@ const PUBLIC_PATHS: Partial<Record<VirtualKey, Path>> = {
   [STORAGE_KEYS.SITE_AUTO_OPEN_LAST_MONTH]: ['automation', 'siteAutoOpenLastMonth'],
   [STORAGE_KEYS.SITE_AUTO_OPEN_TABS]: ['settings', 'siteAutoOpenTabs'], [STORAGE_KEYS.WEB_EMBED_FEATURES]: ['webEmbed'],
   [STORAGE_KEYS.LAST_VIEW]: ['navigation', 'lastView'],
-  [STORAGE_KEYS.PENDING_ROUTE]: ['transient', 'pendingRoute'], [STORAGE_KEYS.FILE_PICKER_VIEW]: ['transient', 'filePickerView'],
-  [STORAGE_KEYS.PT_DOWNLOAD_TITLE]: ['transient', 'ptDownloadTitle'], [STORAGE_KEYS.WEBDAV_CONFIG]: ['backup', 'webdav'],
+  [STORAGE_KEYS.WEBDAV_CONFIG]: ['backup', 'webdav'],
 }
 
-const CACHE_NAMES: Partial<Record<VirtualKey, string>> = {
-  [STORAGE_KEYS.FRONTEND_LATEST_CACHE]: 'frontendLatest',
-  [STORAGE_KEYS.SOFTWARE_LATEST_CACHE]: 'softwareLatest',
-  [STORAGE_KEYS.EXTENSION_LATEST_CACHE]: 'extensionLatest',
+// 瞬态跳转数据存入内存级 session 存储，避免高频污染持久化 PublicStore
+const SESSION_TRANSIENT_KEYS: Partial<Record<VirtualKey, StorageItemKey>> = {
+  [STORAGE_KEYS.PENDING_ROUTE]: 'session:mpt2.transient.pendingRoute',
+  [STORAGE_KEYS.FILE_PICKER_VIEW]: 'session:mpt2.transient.filePickerView',
+  [STORAGE_KEYS.PT_DOWNLOAD_TITLE]: 'session:mpt2.transient.ptDownloadTitle',
+}
+
+const LEGACY_PUBLIC_FALLBACK_PATHS: Partial<Record<VirtualKey, Path>> = {
+  [STORAGE_KEYS.SITE_FAVICON_CACHE]: ['settings', 'siteFaviconCache'],
+  [STORAGE_KEYS.PENDING_ROUTE]: ['transient', 'pendingRoute'],
+  [STORAGE_KEYS.FILE_PICKER_VIEW]: ['transient', 'filePickerView'],
+  [STORAGE_KEYS.PT_DOWNLOAD_TITLE]: ['transient', 'ptDownloadTitle'],
+}
+
+const CACHE_NAMES: Partial<Record<VirtualKey, { name: string; ttlMs?: number }>> = {
+  [STORAGE_KEYS.FRONTEND_LATEST_CACHE]: { name: 'frontendLatest' },
+  [STORAGE_KEYS.SOFTWARE_LATEST_CACHE]: { name: 'softwareLatest' },
+  [STORAGE_KEYS.EXTENSION_LATEST_CACHE]: { name: 'extensionLatest' },
+  [STORAGE_KEYS.SITE_FAVICON_CACHE]: { name: 'siteFaviconCache', ttlMs: FAVICON_CACHE_TTL_MS },
 }
 
 function getPath(root: unknown, path: Path): unknown {
@@ -73,8 +90,24 @@ function setPath(root: Record<string, unknown>, path: Path, value: unknown): voi
 }
 
 export async function storageGet<T>(key: AppStorageKey): Promise<T | null> {
-  const name = CACHE_NAMES[key as VirtualKey]
-  if (name) return storeRepository.getCache<T>(name)
+  const sessionKey = SESSION_TRANSIENT_KEYS[key as VirtualKey]
+  if (sessionKey) {
+    const sessionVal = await storage.getItem<T>(sessionKey)
+    if (sessionVal != null) return sessionVal
+    const legacyPath = LEGACY_PUBLIC_FALLBACK_PATHS[key as VirtualKey]
+    if (legacyPath) return (getPath(await storeRepository.getPublicStore(), legacyPath) as T) ?? null
+    return null
+  }
+
+  const cacheSpec = CACHE_NAMES[key as VirtualKey]
+  if (cacheSpec) {
+    const cached = await storeRepository.getCache<T>(cacheSpec.name)
+    if (cached != null) return cached
+    const legacyPath = LEGACY_PUBLIC_FALLBACK_PATHS[key as VirtualKey]
+    if (legacyPath) return (getPath(await storeRepository.getPublicStore(), legacyPath) as T) ?? null
+    return null
+  }
+
   const path = PUBLIC_PATHS[key as VirtualKey]
   if (path) return (getPath(await storeRepository.getPublicStore(), path) as T) ?? null
   if (key === STORAGE_KEYS.AI_TOKEN) return ((await getPrivateStore()).services?.aiToken as T) || null
@@ -82,8 +115,18 @@ export async function storageGet<T>(key: AppStorageKey): Promise<T | null> {
 }
 
 export async function storageSet<T>(key: AppStorageKey, value: T): Promise<void> {
-  const name = CACHE_NAMES[key as VirtualKey]
-  if (name) return storeRepository.setCache(name, value)
+  const sessionKey = SESSION_TRANSIENT_KEYS[key as VirtualKey]
+  if (sessionKey) {
+    await storage.setItem(sessionKey, value)
+    return
+  }
+
+  const cacheSpec = CACHE_NAMES[key as VirtualKey]
+  if (cacheSpec) {
+    await storeRepository.setCache(cacheSpec.name, value, cacheSpec.ttlMs)
+    return
+  }
+
   const path = PUBLIC_PATHS[key as VirtualKey]
   if (path) {
     await updatePublicStore((draft) => setPath(draft as unknown as Record<string, unknown>, path, value))
@@ -97,8 +140,25 @@ export async function storageSet<T>(key: AppStorageKey, value: T): Promise<void>
 }
 
 export async function storageRemove(key: AppStorageKey): Promise<void> {
-  const name = CACHE_NAMES[key as VirtualKey]
-  if (name) return storeRepository.removeCache(name)
+  const sessionKey = SESSION_TRANSIENT_KEYS[key as VirtualKey]
+  if (sessionKey) {
+    await storage.removeItem(sessionKey)
+    const legacyPath = LEGACY_PUBLIC_FALLBACK_PATHS[key as VirtualKey]
+    if (legacyPath) {
+      const publicStore = await storeRepository.getPublicStore()
+      if (getPath(publicStore, legacyPath) !== undefined) {
+        await updatePublicStore((draft) => setPath(draft as unknown as Record<string, unknown>, legacyPath, undefined))
+      }
+    }
+    return
+  }
+
+  const cacheSpec = CACHE_NAMES[key as VirtualKey]
+  if (cacheSpec) {
+    await storeRepository.removeCache(cacheSpec.name)
+    return
+  }
+
   const path = PUBLIC_PATHS[key as VirtualKey]
   if (path) {
     await updatePublicStore((draft) => setPath(draft as unknown as Record<string, unknown>, path, undefined))
@@ -110,6 +170,14 @@ export async function storageRemove(key: AppStorageKey): Promise<void> {
 }
 
 export function watchStorage<T>(key: AppStorageKey, cb: (newValue: T | null, oldValue: T | null) => void): () => void {
+  const sessionKey = SESSION_TRANSIENT_KEYS[key as VirtualKey]
+  if (sessionKey) {
+    return storage.watch<T>(sessionKey, (next, previous) => {
+      if (JSON.stringify(next ?? null) !== JSON.stringify(previous ?? null)) {
+        cb(next ?? null, previous ?? null)
+      }
+    })
+  }
   const path = PUBLIC_PATHS[key as VirtualKey]
   if (!path) return () => undefined
   return storage.watch<PublicStoreV1>(STORE_KEYS.PUBLIC, (next, previous) => {

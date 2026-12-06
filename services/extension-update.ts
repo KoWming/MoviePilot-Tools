@@ -111,7 +111,7 @@ export function getCurrentExtensionVersion(): string {
   } catch {
     /* 忽略非扩展上下文 */
   }
-  return typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.1.1'
+  return typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.3.0'
 }
 
 /** 规范化版本号字符串，如 'v2.0.1' -> '2.0.1' */

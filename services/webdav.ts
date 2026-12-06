@@ -1,4 +1,5 @@
 // WebDAV 按内容分文件加密备份
+import { bufToB64, encodeUtf8 } from '../core/crypto'
 import { STORAGE_KEYS, storageGet, storageSet } from '../core/storage'
 import { getPrivateStore, updatePrivateStore } from '../core/private-vault'
 import { ALARM, reconfigureAlarm } from '../core/alarms'
@@ -120,8 +121,36 @@ export async function saveWebDavConfig(cfg: WebDavConfig): Promise<void> {
   )
 }
 
+const WEBDAV_META_TIMEOUT_MS = 20_000
+const WEBDAV_FILE_TIMEOUT_MS = 60_000
+
+export function encodeWebDavBasicAuth(username: string, password: string): string {
+  return `Basic ${bufToB64(encodeUtf8(`${username}:${password}`))}`
+}
+
 function authHeader(cfg: WebDavConfig): string {
-  return `Basic ${btoa(`${cfg.username}:${cfg.password}`)}`
+  return encodeWebDavBasicAuth(cfg.username, cfg.password)
+}
+
+async function webdavFetch(
+  url: string,
+  init: RequestInit,
+  timeoutMs = WEBDAV_META_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort(new DOMException('WebDAV request timeout', 'TimeoutError'))
+  }, timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } catch (error) {
+    if (timedOut) throw new Error('WebDAV 服务器连接或传输超时')
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export function dirUrl(cfg: WebDavConfig): string {
@@ -150,7 +179,7 @@ function snapshotFileUrl(cfg: WebDavConfig, id: string, name: string): string {
 }
 
 async function makeDir(url: string, cfg: WebDavConfig): Promise<void> {
-  const res = await fetch(url, { method: 'MKCOL', headers: { Authorization: authHeader(cfg) } })
+  const res = await webdavFetch(url, { method: 'MKCOL', headers: { Authorization: authHeader(cfg) } })
   if (!res.ok && res.status !== 405) throw new Error(`创建目录失败：HTTP ${res.status}`)
 }
 
@@ -167,7 +196,7 @@ function assertConfigured(cfg: WebDavConfig): void {
 /** 测试当前 WebDAV 配置、身份凭据和备份目录访问权限。 */
 export async function testWebDavConnection(cfg: WebDavConfig): Promise<void> {
   assertConfigured(cfg)
-  const res = await fetch(dirUrl(cfg), {
+  const res = await webdavFetch(dirUrl(cfg), {
     method: 'PROPFIND',
     headers: { Authorization: authHeader(cfg), Depth: '0' },
   })
@@ -200,11 +229,15 @@ export async function backupNow(onProgress?: BackupProgressHandler): Promise<str
         totalBytes: file.data.byteLength,
         currentFile: file.name,
       })
-      const res = await fetch(snapshotFileUrl(cfg, snapshot.manifest.id, file.name), {
-        method: 'PUT',
-        headers: { Authorization: authHeader(cfg), 'Content-Type': file.contentType },
-        body: new Blob([file.data], { type: file.contentType }),
-      })
+      const res = await webdavFetch(
+        snapshotFileUrl(cfg, snapshot.manifest.id, file.name),
+        {
+          method: 'PUT',
+          headers: { Authorization: authHeader(cfg), 'Content-Type': file.contentType },
+          body: new Blob([file.data], { type: file.contentType }),
+        },
+        WEBDAV_FILE_TIMEOUT_MS,
+      )
       if (!res.ok) throw new Error(`上传 ${file.name} 失败：HTTP ${res.status}`)
       onProgress?.({
         phase: 'uploading',
@@ -217,7 +250,7 @@ export async function backupNow(onProgress?: BackupProgressHandler): Promise<str
     }
     onProgress?.({ phase: 'committing', label: '正在提交备份清单', percent: 92, indeterminate: true })
     const manifestText = JSON.stringify(snapshot.manifest)
-    const manifestRes = await fetch(snapshotFileUrl(cfg, snapshot.manifest.id, 'manifest.json'), {
+    const manifestRes = await webdavFetch(snapshotFileUrl(cfg, snapshot.manifest.id, 'manifest.json'), {
       method: 'PUT',
       headers: { Authorization: authHeader(cfg), 'Content-Type': 'application/json' },
       body: manifestText,
@@ -251,7 +284,7 @@ export async function tryAutoBackupOnChange(): Promise<void> {
 
 async function propfindEntries(cfg: WebDavConfig, relativeDir = ''): Promise<string[]> {
   const url = relativeDir ? snapshotDirUrl(cfg, relativeDir) : dirUrl(cfg)
-  const res = await fetch(url, {
+  const res = await webdavFetch(url, {
     method: 'PROPFIND',
     headers: { Authorization: authHeader(cfg), Depth: '1' },
   })
@@ -270,12 +303,16 @@ async function propfindEntries(cfg: WebDavConfig, relativeDir = ''): Promise<str
 }
 
 async function downloadWebDavText(cfg: WebDavConfig, name: string): Promise<string | null> {
-  const res = await fetch(fileUrl(cfg, name), { headers: { Authorization: authHeader(cfg) } })
+  const res = await webdavFetch(fileUrl(cfg, name), { headers: { Authorization: authHeader(cfg) } })
   return res.ok ? res.text() : null
 }
 
 async function downloadWebDavBytes(cfg: WebDavConfig, name: string): Promise<Uint8Array | null> {
-  const res = await fetch(fileUrl(cfg, name), { headers: { Authorization: authHeader(cfg) } })
+  const res = await webdavFetch(
+    fileUrl(cfg, name),
+    { headers: { Authorization: authHeader(cfg) } },
+    WEBDAV_FILE_TIMEOUT_MS,
+  )
   return res.ok ? new Uint8Array(await res.arrayBuffer()) : null
 }
 
@@ -307,7 +344,7 @@ export async function listBackups(): Promise<BackupSnapshotSummary[]> {
 }
 
 async function deleteWebDavSnapshotDir(cfg: WebDavConfig, id: string): Promise<void> {
-  await fetch(snapshotDirUrl(cfg, id), {
+  await webdavFetch(snapshotDirUrl(cfg, id), {
     method: 'DELETE',
     headers: { Authorization: authHeader(cfg) },
   }).catch(() => undefined)

@@ -94,7 +94,7 @@
 
     <div v-else class="sm-list">
       <div
-        v-for="site in filteredSites"
+        v-for="site in visibleSites"
         :key="siteRowKey(site)"
         class="sm-card"
         :class="{
@@ -260,6 +260,11 @@
           </div>
         </div>
       </div>
+      <div
+        v-if="visibleSites.length < filteredSites.length"
+        ref="siteListSentinelRef"
+        class="sm-load-sentinel"
+      />
     </div>
 
     <!-- 添加/编辑站点：仅覆盖主内容区，保留侧栏与顶栏 -->
@@ -582,7 +587,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import {
   mdiPlus,
   mdiMagnify,
@@ -629,7 +634,7 @@ import {
   type SupportingDict,
 } from '../services/site-manage'
 import { fetchClients } from '../services/download'
-import type { DownloadClient, Site, SiteRow, SiteStatus } from '../core/types'
+import type { DownloadClient, Site, SiteDomainAlias, SiteRow, SiteStatus } from '../core/types'
 import { STORAGE_KEYS, storageGet, storageSet } from '../core/storage'
 import { hostnameOf } from '../utils/url'
 import { stablePaletteValue } from '../utils/format'
@@ -663,6 +668,7 @@ const aliasSwitching = ref('')
 const configuredCache = ref<Site[]>([])
 const supportingDetails = ref<SupportingDict>({})
 const browserSessionMap = ref<BrowserSessionMap>(new Map())
+const customAliasesCache = ref<SiteDomainAlias[]>([])
 
 const filters = reactive<Record<SiteFilterKey, boolean>>({ ...DEFAULT_SITE_FILTERS })
 const siteSearch = ref('')
@@ -734,6 +740,7 @@ function rebuildRows(): void {
     browserMap: browserSessionMap.value,
     browserUA: typeof navigator !== 'undefined' ? navigator.userAgent : '',
     expandNotOwned: !!filters.notOwned,
+    customAliases: customAliasesCache.value,
   })
   sites.value = siteRows.value.map((r) => r.site!).filter(Boolean)
 }
@@ -742,7 +749,7 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const [serverSites, supporting, allCookies] = await Promise.all([
+    const [serverSites, supporting, allCookies, customAliases] = await Promise.all([
       fetchSites(),
       fetchSupporting(),
       new Promise<chrome.cookies.Cookie[]>((resolve) => {
@@ -752,9 +759,11 @@ async function load(): Promise<void> {
           resolve([])
         }
       }),
+      loadCustomDomainAliases(),
     ])
     supportingDetails.value = supporting
     browserSessionMap.value = buildBrowserCookieMap(allCookies)
+    customAliasesCache.value = customAliases
 
     const configured = await Promise.all(
       serverSites.map(async (s): Promise<Site> => {
@@ -772,7 +781,15 @@ async function load(): Promise<void> {
       const domain = (s.domain || hostnameOf(s.url || '')).toLowerCase()
       return { domain, id: s.id, icon: s.icon, name: s.name, url: s.url }
     })
-    siteIconMap.value = await resolveSiteIconsBatch(iconInputs)
+    loading.value = false
+    void resolveSiteIconsBatch(iconInputs, {
+      deferNetworkDiscover: true,
+      onUpdate: (map) => {
+        siteIconMap.value = map
+      },
+    }).then((map) => {
+      siteIconMap.value = map
+    })
   } catch (e) {
     error.value = String(e)
   } finally {
@@ -833,17 +850,21 @@ function showOverwrite(s: Site): boolean {
   )
 }
 function showUpdate(s: Site): boolean {
+  const st = statusOf(s)
   return !!(
     s.id &&
     (s.cookieDiff || s.uaDiff) &&
     !s.isDisabled &&
     !s.isUpdateDisabled &&
     !isApiSite(s) &&
-    statusOf(s).browser
+    !st.notLoggedIn
   )
 }
 function showUpdateUA(s: Site): boolean {
-  return !!(isApiSite(s) && s.id && s.uaDiff && !s.isDisabled)
+  return !!(isApiSite(s) && s.id && s.uaDiff && !s.isDisabled && !s.isUpdateDisabled)
+}
+function isSitePendingUpdate(s: Site): boolean {
+  return showUpdate(s) || showUpdateUA(s)
 }
 function showLogin(s: Site): boolean {
   return !!(s.id && statusOf(s).notLoggedIn && !s.isDisabled)
@@ -915,32 +936,54 @@ const filteredSites = computed<Site[]>(() => {
       .some((value) => value.toLowerCase().includes(keyword)),
   )
 })
+const SITE_RENDER_BATCH = 36
+const visibleSiteCount = ref(SITE_RENDER_BATCH)
+const siteListSentinelRef = ref<HTMLElement | null>(null)
+const visibleSites = computed<Site[]>(() =>
+  filteredSites.value.slice(0, visibleSiteCount.value),
+)
+let sentinelObserver: IntersectionObserver | null = null
+
+watch([() => filteredSites.value.length, siteSearch], () => {
+  visibleSiteCount.value = SITE_RENDER_BATCH
+})
+
+watch(
+  siteListSentinelRef,
+  (sentinel) => {
+    sentinelObserver?.disconnect()
+    sentinelObserver = null
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return
+    sentinelObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          if (visibleSiteCount.value < filteredSites.value.length) {
+            visibleSiteCount.value += SITE_RENDER_BATCH
+          }
+        }
+      },
+      { rootMargin: '360px 0px' },
+    )
+    sentinelObserver.observe(sentinel)
+  },
+  { flush: 'post' },
+)
+
+onBeforeUnmount(() => {
+  sentinelObserver?.disconnect()
+  sentinelObserver = null
+})
+
 const configuredCount = computed(() => configuredCache.value.length)
 const supportingCount = computed(() => Object.keys(supportingDetails.value).length)
 const pendingCount = computed(
-  () =>
-    filteredSites.value.filter(
-      (s) =>
-        !!(s.cookieDiff || s.uaDiff) &&
-        !!s.id &&
-        !s.isDisabled &&
-        !s.isUpdateDisabled,
-    ).length,
+  () => filteredSites.value.filter(isSitePendingUpdate).length,
 )
 const canOverwrite = computed(() =>
-  filteredSites.value.some((s) => {
-    const st = statusOf(s)
-    return !!s.id && !!s.cookie && !isApiSite(s) && !s.isDisabled && (s.cookieDiff || st.notLoggedIn)
-  }),
+  filteredSites.value.some((s) => showOverwrite(s)),
 )
 const canUpdate = computed(() =>
-  filteredSites.value.some(
-    (s) =>
-      !!s.id &&
-      !!(s.cookieDiff || s.uaDiff) &&
-      !s.isDisabled &&
-      !s.isUpdateDisabled,
-  ),
+  filteredSites.value.some(isSitePendingUpdate),
 )
 
 // 筛选持久化
@@ -980,10 +1023,7 @@ async function openAll(): Promise<void> {
 }
 
 async function overwriteAll(): Promise<void> {
-  const list = filteredSites.value.filter((s) => {
-    const st = statusOf(s)
-    return !!s.cookie && !isApiSite(s) && !s.isDisabled && (s.cookieDiff || st.notLoggedIn)
-  })
+  const list = filteredSites.value.filter((s) => showOverwrite(s))
   if (!list.length) return
   try {
     await confirmAction(`确定将 ${list.length} 个站点的服务器 Cookie 覆盖到浏览器吗？`, {
@@ -1014,9 +1054,7 @@ async function overwriteAll(): Promise<void> {
 }
 
 async function updateAll(): Promise<void> {
-  const list = filteredSites.value.filter(
-    (s) => (s.cookieDiff || s.uaDiff) && !s.isDisabled && !s.isUpdateDisabled,
-  )
+  const list = filteredSites.value.filter(isSitePendingUpdate)
   if (!list.length) return
   try {
     await confirmAction(`确定要更新 ${list.length} 个有差异的站点信息吗？`, {
@@ -1030,7 +1068,7 @@ async function updateAll(): Promise<void> {
   let ok = 0
   for (const s of list) {
     try {
-      if ((await syncSiteToServer(s)).ok) ok++
+      if ((await syncSiteToServer(s, { customAliases: customAliasesCache.value })).ok) ok++
     } catch {
       /* 单个站点同步失败时继续处理其余站点。 */
     }
@@ -1055,7 +1093,7 @@ async function doOverwrite(s: Site): Promise<void> {
 }
 async function doUpdate(s: Site): Promise<void> {
   try {
-    const result = await syncSiteToServer(s)
+    const result = await syncSiteToServer(s, { customAliases: customAliasesCache.value })
     if (result.ok) {
       await refresh()
       ElMessage.success('站点信息更新成功')
@@ -1121,9 +1159,12 @@ async function addAliasToSite(): Promise<void> {
   aliasSaving.value = true
   try {
     await addCustomDomainAlias(site.id, value)
-    aliasDomains.value = (await loadCustomDomainAliases())
+    const allAliases = await loadCustomDomainAliases()
+    customAliasesCache.value = allAliases
+    aliasDomains.value = allAliases
       .filter((alias) => String(alias.siteId) === String(site.id))
       .map((alias) => alias.domain)
+    rebuildRows()
     aliasInput.value = ''
     ElMessage.success('备用域名已关联')
   } catch (error) {
@@ -1139,7 +1180,9 @@ async function removeAliasFromSite(domain: string): Promise<void> {
 
   try {
     await removeCustomDomainAlias(domain)
+    customAliasesCache.value = await loadCustomDomainAliases()
     aliasDomains.value = aliasDomains.value.filter((alias) => alias !== domain)
+    rebuildRows()
     ElMessage.success('备用域名已移除')
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '移除备用域名失败')
@@ -1360,13 +1403,13 @@ async function onSave(): Promise<void> {
   if (siteType.value === 'cookie') {
     payload.cookie = form.cookie
     payload.ua = form.ua
-    payload.apikey = ''
-    payload.token = ''
+    payload.apikey = editing.value ? form.apikey : ''
+    payload.token = editing.value ? form.token : ''
   } else {
     payload.apikey = form.apikey
     payload.token = form.token
-    payload.cookie = ''
-    payload.ua = ''
+    payload.cookie = editing.value ? form.cookie : ''
+    payload.ua = editing.value ? form.ua : ''
   }
 
   if (isLimit.value) {

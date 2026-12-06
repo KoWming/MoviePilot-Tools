@@ -103,6 +103,8 @@ export interface SiteUserData {
 export interface SiteConnectionStat {
   domain: string
   seconds?: number
+  success?: number
+  fail?: number
   succ_rate?: number
   /** 0 正常，1 失败 */
   lst_state?: number
@@ -134,9 +136,11 @@ export interface DownloadTask {
   season_episode?: string
   media?: {
     title?: string
-    episode?: string
-    season?: string
+    episode?: string | number | number[]
+    season?: string | number | number[]
     image?: string
+    poster?: string
+    backdrop?: string
   }
 }
 
@@ -177,6 +181,7 @@ export interface AddDownloadRequest {
   media_in?: Record<string, unknown>
   downloader?: string
   save_path?: string
+  allow_unrecognized?: boolean
   tmdbid?: number
   doubanid?: string
   label?: string
@@ -198,10 +203,12 @@ export interface UserInfo {
   avatar?: string
   is_superuser?: boolean
   is_active?: boolean
+  is_otp?: boolean
   email?: string
   roles?: string[]
   /** 普通用户功能权限；超管默认全开 */
   permissions?: UserPermissions | Record<string, unknown>
+  settings?: Record<string, unknown>
 }
 
 export interface TotpSite {
@@ -244,13 +251,14 @@ export interface PtCredential {
   autoFillEnabled?: boolean
 }
 
-/** 站点黑名单条目（凭据/填充拦截） */
+/** 站点黑名单条目（凭据/验证码/两步验证填充与保存提示拦截） */
 export interface SiteBlacklistEntry {
   id: string
   domain: string
   name?: string
   blockLoginFill?: boolean
   blockCaptchaFill?: boolean
+  blockTotpFill?: boolean
   blockCredentialSavePrompt?: boolean
   createdAt?: string
   updatedAt?: string

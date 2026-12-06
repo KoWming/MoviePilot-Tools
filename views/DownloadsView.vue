@@ -269,15 +269,21 @@ import {
   stopDownload,
   deleteTask,
   addDownload,
+  addDownloadWithMedia,
+  recognizeMedia,
   fetchDirectories,
   fetchSiteResources,
 } from '../services/download'
 import { fetchSites, fetchSupporting } from '../services/site-manage'
 import { loadCustomDomainAliases } from '../services/site-domain-alias'
-import { buildSiteTorrent, findConfiguredSiteForUrl, findTorrentForPage } from '../services/site-torrent'
+import {
+  findConfiguredSiteForUrl,
+  resolveSiteTorrentForPage,
+} from '../services/site-torrent'
 import type { DownloadClient, DownloadTask, DownloadDirectory } from '../core/types'
 import { STORAGE_KEYS, storageGet, storageRemove } from '../core/storage'
 import { getActiveBaseUrl } from '../core/auth-session'
+import { resolveWallpaperUrl } from '../core/theme'
 import { ElMessage, confirmAction, confirmDelete } from '../utils/ui'
 import { formatFileSize } from '../utils/format'
 import {
@@ -305,8 +311,12 @@ const addDownloader = ref('')
 const savePath = ref('')
 const downloadLabel = ref('MOVIEPILOT')
 const sitePageTitle = ref('')
+const sitePageEnclosure = ref('')
+const sitePageDescription = ref('')
+const siteSourcePageUrl = ref('')
 const submitting = ref(false)
 const directories = ref<DownloadDirectory[]>([])
+const activeServerBaseUrl = ref('')
 
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
@@ -353,12 +363,34 @@ function displayTitle(item: DownloadTask): string {
   return item.media?.title || item.name || item.title || '未知任务'
 }
 
-/** 季集标签：优先 media.season + episode，否则 season_episode */
+function formatMediaPart(
+  val: number | number[] | string | undefined,
+  prefix: 'S' | 'E',
+): string {
+  if (val == null || val === '') return ''
+  if (Array.isArray(val)) {
+    const nums = val.filter((n) => Number.isFinite(n))
+    if (!nums.length) return ''
+    const start = `${prefix}${String(nums[0]).padStart(2, '0')}`
+    return nums.length > 1
+      ? `${start}-${prefix}${String(nums[nums.length - 1]).padStart(2, '0')}`
+      : start
+  }
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? `${prefix}${String(val).padStart(2, '0')}` : ''
+  }
+  const s = val.trim()
+  if (!s) return ''
+  return /^\d+$/.test(s) ? `${prefix}${s.padStart(2, '0')}` : s
+}
+
+/** 季集标签：优先 season_episode，否则格式化 media.season / media.episode */
 function episodeLabelOf(item: DownloadTask): string {
-  const se = item.media?.season
-  const ep = item.media?.episode
-  if (se || ep) return [se, ep].filter(Boolean).join(' ')
-  return (item.season_episode || '').trim()
+  const direct = (item.season_episode || '').trim()
+  if (direct) return direct
+  const se = formatMediaPart(item.media?.season, 'S')
+  const ep = formatMediaPart(item.media?.episode, 'E')
+  return [se, ep].filter(Boolean).join(' ')
 }
 
 /** 体积 ↑上传 ↓下载 剩余时间 */
@@ -371,7 +403,8 @@ function speedLineOf(item: DownloadTask): string {
 }
 
 function posterStyle(item: DownloadTask): Record<string, string> {
-  const img = item.media?.image
+  const raw = item.media?.backdrop || item.media?.image || item.media?.poster || ''
+  const img = raw ? resolveWallpaperUrl(raw, activeServerBaseUrl.value) : ''
   if (img) {
     return {
       backgroundImage: `url("${img}")`,
@@ -570,6 +603,9 @@ function resetAddForm() {
   inputValue.value = ''
   downloadLabel.value = 'MOVIEPILOT'
   sitePageTitle.value = ''
+  sitePageEnclosure.value = ''
+  sitePageDescription.value = ''
+  siteSourcePageUrl.value = ''
   savePath.value = ''
 }
 
@@ -624,21 +660,45 @@ async function submitSiteDownload(pageUrl: string): Promise<boolean> {
   const site = findConfiguredSiteForUrl(pageUrl, sites, supporting, aliases)
   if (!site) throw new Error('未找到与该详情页匹配的 MoviePilot 站点配置')
 
-  const resources = await fetchSiteResources(site.id)
-  if (!resources.ok) throw new Error(resources.message || '站点资源加载失败')
-  const resource = findTorrentForPage(pageUrl, resources.data)
-  if (!resource?.enclosure) {
-    throw new Error('未在站点资源中找到当前种子，请确认 MoviePilot 站点 Cookie 有效后重试')
+  // 仅当输入框仍为悬浮按钮传入的同一详情页时，复用从该页面采集到的标题与下载链接
+  const sameCapturedPage =
+    !siteSourcePageUrl.value || siteSourcePageUrl.value.trim() === pageUrl.trim()
+  const fallbackTitle =
+    (sameCapturedPage ? sitePageTitle.value : '') || extractTitleFromUrl(pageUrl)
+  const resolved = await resolveSiteTorrentForPage({
+    pageUrl,
+    site,
+    fallbackTitle,
+    pageEnclosure: sameCapturedPage ? sitePageEnclosure.value : '',
+    pageDescription: sameCapturedPage ? sitePageDescription.value : '',
+    fetchResources: (siteId, options) => fetchSiteResources(siteId, options),
+  })
+  if (!resolved.ok) {
+    throw new Error(resolved.message)
   }
 
-  const torrent = buildSiteTorrent(
-    resource,
-    site,
-    pageUrl,
-    sitePageTitle.value || extractTitleFromUrl(pageUrl),
-  )
+  const torrent = resolved.torrent
   const downloader = addDownloader.value || torrent.site_downloader || site.downloader || ''
   if (!downloader) throw new Error('未找到可用下载器')
+
+  // 详情页直链兜底分支尚未经过站点索引元数据富化，先尝试预识别媒体信息以提升归档准确度
+  if (resolved.source === 'page-enclosure' && torrent.title && torrent.title !== '未知种子') {
+    try {
+      const recognized = await recognizeMedia(torrent.title, torrent.description || undefined)
+      if (recognized.media_info) {
+        const withMedia = await addDownloadWithMedia({
+          torrent_in: torrent,
+          media_in: recognized.media_info,
+          downloader: downloader || undefined,
+          save_path: savePath.value || undefined,
+        })
+        if (withMedia.ok) return true
+      }
+    } catch {
+      /* 预识别异常时继续走标准添加链路 */
+    }
+  }
+
   const res = await addDownload({
     torrent_in: torrent,
     downloader: downloader || undefined,
@@ -649,6 +709,19 @@ async function submitSiteDownload(pageUrl: string): Promise<boolean> {
   const reason = res.message || '添加失败'
   if (!isMediaRecognitionFailure(reason)) throw new Error(reason)
   if (!(await confirmDirectFallback(torrent.title))) return false
+
+  // MoviePilot V3 `/api/v1/download/add` 支持 `allow_unrecognized` 原生跳过识别下载；
+  // 若服务端为 V2 仍返回识别失败，再回退 MoviePilotTools 插件直连下载。
+  const forceAdd = await addDownload({
+    torrent_in: torrent,
+    downloader: downloader || undefined,
+    save_path: savePath.value || undefined,
+    allow_unrecognized: true,
+  })
+  if (forceAdd.ok) return true
+  if (forceAdd.message && !isMediaRecognitionFailure(forceAdd.message)) {
+    throw new Error(forceAdd.message)
+  }
 
   const direct = torrent.enclosure.startsWith('magnet:')
     ? await directDownloadMagnet(torrent.enclosure, directDownloadOptions(downloader))
@@ -727,6 +800,7 @@ watch(
 )
 
 onMounted(async () => {
+  activeServerBaseUrl.value = (await getActiveBaseUrl()) || ''
   await loadDownloaders()
   if (activeDownloader.value) {
     await fetchList(true)
@@ -738,10 +812,16 @@ onMounted(async () => {
       | string
       | {
           path?: string
-          query?: { from?: string; url?: string; title?: string }
+          query?: {
+            from?: string
+            url?: string
+            title?: string
+            enclosure?: string
+            description?: string
+          }
         }
     const route = (await storageGet<PendingRoute>(STORAGE_KEYS.PENDING_ROUTE)) as PendingRoute | null
-    // 兼容旧写法：仅字符串 'downloads'
+    // 兼容仅字符串 'downloads' 的历史格式
     const isDownloads =
       route === 'downloads' ||
       (typeof route === 'object' &&
@@ -751,11 +831,22 @@ onMounted(async () => {
       downloadType.value = 'site'
       const queryUrl =
         typeof route === 'object' && route?.query?.url ? String(route.query.url) : ''
-      if (queryUrl) inputValue.value = queryUrl
+      if (queryUrl) {
+        inputValue.value = queryUrl
+        siteSourcePageUrl.value = queryUrl
+      }
       const titleFromRoute =
         typeof route === 'object' && route?.query?.title ? String(route.query.title) : ''
       const titleStored = (await storageGet<string>(STORAGE_KEYS.PT_DOWNLOAD_TITLE)) || ''
       sitePageTitle.value = (titleFromRoute || titleStored).trim()
+      sitePageEnclosure.value =
+        typeof route === 'object' && route?.query?.enclosure
+          ? String(route.query.enclosure).trim()
+          : ''
+      sitePageDescription.value =
+        typeof route === 'object' && route?.query?.description
+          ? String(route.query.description).trim()
+          : ''
       showAddDownload.value = true
       addDownloader.value = activeDownloader.value
       void loadDirectories()

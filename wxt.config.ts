@@ -110,11 +110,8 @@ export default defineConfig({
     host_permissions: ['<all_urls>'],
     web_accessible_resources: [
       {
-        // offscreen + 构建注入的 ocr 运行时 + 图标
+        // 仅暴露网页内悬浮按钮与提示卡片所需的品牌图标，避免暴露内部推理运行时指纹
         resources: [
-          '/offscreen.html',
-          '/offscreen/index.html',
-          '/ocr/*',
           '/icons/icon.png',
           '/icons/icon-16.png',
           '/icons/icon-32.png',
@@ -133,7 +130,7 @@ export default defineConfig({
   },
   vite: () => ({
     define: {
-      __APP_VERSION__: JSON.stringify(process.env.npm_package_version ?? '2.1.1'),
+      __APP_VERSION__: JSON.stringify(process.env.npm_package_version ?? '2.3.0'),
     },
     resolve: {
       // ORT WASM 由构建后复制到 ocr/，offscreen 用全局 ort.min.js + wasmPaths

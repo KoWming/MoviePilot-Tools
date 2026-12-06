@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  CaptchaImagePendingError,
   captureCaptchaImage,
+  isCaptchaImageReady,
   normalizeTransparentCaptchaPixels,
 } from '../content/captcha-image'
 
@@ -150,5 +152,42 @@ describe('验证码当前图片像素读取', () => {
         createCanvas: () => ({}) as HTMLCanvasElement,
       }),
     ).rejects.toThrow('验证码图片尺寸无效')
+  })
+
+  it('动态流验证码尚未加载完成时不抢先调用 decode 且抛出等待状态错误', async () => {
+    const decodeSpy = vi.fn(async () => undefined)
+    const pendingImage = {
+      complete: false,
+      naturalWidth: 0,
+      naturalHeight: 0,
+      width: 100,
+      height: 30,
+      clientWidth: 100,
+      clientHeight: 30,
+      src: 'https://keylol.com/misc.php?mod=seccode&update=12345&idhash=cSA0',
+      decode: decodeSpy,
+    } as unknown as HTMLImageElement
+
+    expect(isCaptchaImageReady(pendingImage)).toBe(false)
+    await expect(captureCaptchaImage(pendingImage)).rejects.toBeInstanceOf(
+      CaptchaImagePendingError,
+    )
+    expect(decodeSpy).not.toHaveBeenCalled()
+  })
+
+  it('远程验证码图片加载失败但带有 HTML 宽高属性时判定为未就绪', async () => {
+    const brokenImage = {
+      complete: true,
+      naturalWidth: 0,
+      naturalHeight: 0,
+      width: 100,
+      height: 30,
+      clientWidth: 100,
+      clientHeight: 30,
+      src: 'https://keylol.com/misc.php?mod=seccode&update=99999&idhash=cSA0',
+    } as unknown as HTMLImageElement
+
+    expect(isCaptchaImageReady(brokenImage)).toBe(false)
+    await expect(captureCaptchaImage(brokenImage)).rejects.toThrow('验证码图片尺寸无效')
   })
 })

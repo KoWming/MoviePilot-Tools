@@ -40,16 +40,36 @@ export async function directDownloadMagnet(
   })
 }
 
-export async function fetchTorrentBytes(url: string, maxBytes: number): Promise<Uint8Array> {
+export async function fetchTorrentBytes(
+  url: string,
+  maxBytes: number,
+  timeoutMs = 30_000,
+): Promise<Uint8Array> {
   const target = unwrapTorrentUrl(url)
   if (!/^https?:\/\//i.test(target)) throw new Error('种子链接仅支持 http/https')
 
-  const response = await fetch(target, {
-    method: 'GET',
-    credentials: 'include',
-    redirect: 'follow',
-    headers: { Accept: 'application/x-bittorrent, application/octet-stream;q=0.9, */*;q=0.8' },
-  })
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort(new DOMException('Torrent fetch timeout', 'TimeoutError'))
+  }, timeoutMs)
+
+  let response: Response
+  try {
+    response = await fetch(target, {
+      method: 'GET',
+      credentials: 'include',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: { Accept: 'application/x-bittorrent, application/octet-stream;q=0.9, */*;q=0.8' },
+    })
+  } catch (error) {
+    if (timedOut) throw new Error('种子文件获取超时，请检查站点网络连通性')
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
   if (!response.ok) throw new Error(`种子文件获取失败 HTTP ${response.status}`)
 
   const declaredSize = Number(response.headers.get('content-length') || 0)

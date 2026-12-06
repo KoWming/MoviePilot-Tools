@@ -326,6 +326,22 @@ async function recognizeViaServer(host: string, image: string): Promise<string |
   return text || null
 }
 
+/** 解析 AI 接口访问令牌：优先使用本地配置，未配置时尝试读取服务端 API_TOKEN 设置，仍无则回退默认令牌 */
+async function resolveAiToken(): Promise<string> {
+  const configured = ((await storageGet<string>(STORAGE_KEYS.AI_TOKEN)) || '').trim()
+  if (configured) return configured
+  try {
+    const res = await api.get<unknown>('/api/v1/system/setting/API_TOKEN')
+    if (res.ok) {
+      const serverToken = pickSettingValue(res.data)
+      if (serverToken) return serverToken
+    }
+  } catch {
+    /* 无管理员权限或读取失败时回退默认令牌 */
+  }
+  return 'moviepilot'
+}
+
 async function recognizeViaAi(
   image: string,
   expectedLength?: number,
@@ -344,7 +360,7 @@ async function recognizeViaAi(
     /* 查询失败时仍尝试调用 */
   }
 
-  const apiToken = ((await storageGet<string>(STORAGE_KEYS.AI_TOKEN)) || '').trim() || 'moviepilot'
+  const apiToken = await resolveAiToken()
   const dataUrl = image.startsWith('data:') ? image : `data:image/png;base64,${image}`
   const aiUrl = `${base}/api/v1/openai/v1/chat/completions`
 
@@ -374,7 +390,15 @@ async function recognizeViaAi(
       ],
     }),
   })
-  if (!res.ok) return null
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) {
+      throw new Error('AI 接口认证失败，请在设置页填写 MoviePilot API Token')
+    }
+    if (res.status === 503) {
+      throw new Error('MoviePilot AI 智能助手未就绪')
+    }
+    throw new Error(`AI 识别请求失败 (HTTP ${res.status})`)
+  }
   const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
   return data.choices?.[0]?.message?.content?.trim() ?? null
 }

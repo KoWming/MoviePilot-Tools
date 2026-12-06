@@ -119,10 +119,15 @@ export interface AgentChatMessage {
 
 export interface AgentStreamEvent {
   type: string
+  id?: string
+  tool_call_id?: string
+  tool_name?: string
+  status?: string
   content?: string
   message?: string
   message_i18n?: string
   session_id?: string
+  assistant_message_id?: string
   message_id?: string
   attachment?: AgentMessageAttachment
   choice?: Partial<AgentChoiceCard> & {
@@ -351,6 +356,10 @@ export async function getAgentSession(sessionId: string): Promise<{
 export async function deleteAgentSession(sessionId: string): Promise<void> {
   const res = await api.del<unknown>(`/api/v1/message/agent/sessions/${encodeURIComponent(sessionId)}`)
   if (!res.ok) throw new Error(res.error || `删除失败 HTTP ${res.status}`)
+  const root = asRecord(res.data)
+  if (root && root.success === false) {
+    throw new Error(stringify(root.message_i18n || root.message) || '删除会话失败')
+  }
 }
 
 export async function stopAgentSession(sessionId: string): Promise<void> {
@@ -404,7 +413,10 @@ export async function listAgentCommands(): Promise<AgentSlashCommand[]> {
     .filter((item) => item.command.startsWith('/'))
 }
 
-/** 拼接附件地址（相对路径补 baseUrl） */
+/**
+ * 拼接附件地址（相对路径补 baseUrl）：
+ * MoviePilot V3 附件登记返回 `message/agent/file/{id}`（相对 `/api/v1/`），需补齐 API 前缀。
+ */
 export async function resolveAgentMediaUrl(url?: string): Promise<string> {
   if (!url) return ''
   if (/^(https?:|data:|blob:)/i.test(url)) return url
@@ -412,7 +424,8 @@ export async function resolveAgentMediaUrl(url?: string): Promise<string> {
   if (!base) return url
   try {
     if (url.startsWith('/')) return new URL(url, base).toString()
-    return new URL(url, base.endsWith('/') ? base : `${base}/`).toString()
+    const normalizedPath = /^api\/v\d+\//i.test(url) ? `/${url}` : `/api/v1/${url}`
+    return new URL(normalizedPath, base).toString()
   } catch {
     return url
   }
@@ -525,6 +538,9 @@ export async function streamAgentChat(
     images?: string[]
     files?: AgentOutgoingFile[] | unknown[]
     audio_refs?: string[]
+    choice_selection?: AgentChoiceSelection
+    original_message_id?: string
+    original_chat_id?: string | null
     echo_user?: boolean
   },
   handlers: StreamHandlers,
@@ -536,6 +552,7 @@ export async function streamAgentChat(
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
+    'X-MoviePilot-Agent-Interaction': '1',
   }
   if (token) headers.Authorization = `Bearer ${token.replace(/^Bearer\s+/i, '').trim()}`
 
@@ -549,6 +566,9 @@ export async function streamAgentChat(
       images: body.images || [],
       files: body.files || [],
       audio_refs: body.audio_refs || [],
+      ...(body.choice_selection ? { choice_selection: body.choice_selection } : {}),
+      ...(body.original_message_id ? { original_message_id: body.original_message_id } : {}),
+      ...(body.original_chat_id ? { original_chat_id: body.original_chat_id } : {}),
       echo_user: body.echo_user !== false,
     }),
     signal: handlers.signal,
@@ -576,14 +596,29 @@ export async function streamAgentChat(
   let buffer = ''
 
   const parseBlock = (block: string): AgentStreamEvent | null => {
-    const data = block
-      .split('\n')
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.slice(5).trimStart())
-      .join('\n')
-    if (!data) return null
+    let eventName = ''
+    const dataLines: string[] = []
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (!rawLine || rawLine.startsWith(':')) continue
+      const colonIdx = rawLine.indexOf(':')
+      const field = colonIdx >= 0 ? rawLine.slice(0, colonIdx) : rawLine
+      let val = colonIdx >= 0 ? rawLine.slice(colonIdx + 1) : ''
+      if (val.startsWith(' ')) val = val.slice(1)
+      if (field === 'event') eventName = val.trim()
+      else if (field === 'data') dataLines.push(val)
+    }
+    const data = dataLines.join('\n')
+    if (!data.trim()) return null
     try {
-      return JSON.parse(data) as AgentStreamEvent
+      const parsed = JSON.parse(data) as Record<string, unknown>
+      if (eventName === 'interaction-protected') {
+        const content = typeof parsed.content === 'string' ? parsed.content : ''
+        return content ? { type: 'delta', content } : null
+      }
+      if (typeof parsed.type !== 'string' && eventName && eventName !== 'message') {
+        parsed.type = eventName
+      }
+      return parsed as unknown as AgentStreamEvent
     } catch {
       return null
     }
@@ -593,7 +628,7 @@ export async function streamAgentChat(
     const { value, done } = await reader.read()
     if (done) break
     buffer += decoder.decode(value, { stream: true })
-    const blocks = buffer.split(/\n\n/)
+    const blocks = buffer.split(/\r?\n\r?\n/)
     buffer = blocks.pop() || ''
     for (const block of blocks) {
       const event = parseBlock(block)

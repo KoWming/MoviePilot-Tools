@@ -3,8 +3,34 @@ export interface CaptchaCanvasOptions {
   createCanvas?: () => HTMLCanvasElement
 }
 
+export class CaptchaImagePendingError extends Error {
+  constructor(message = '验证码图片仍在加载') {
+    super(message)
+    this.name = 'CaptchaImagePendingError'
+  }
+}
+
 const TRANSPARENT_ALPHA_THRESHOLD = 250
 const TRANSPARENT_PIXEL_RATIO = 0.05
+
+/**
+ * 判断页面验证码图片是否已完成加载且具备有效像素尺寸。
+ * 动态无缓存验证码在网络流未完成前不得抢先调用 decode 或截图，避免流解码异常及空白帧误判。
+ */
+export function isCaptchaImageReady(image: HTMLImageElement): boolean {
+  if (image.complete === false) return false
+  const src = (image.currentSrc || image.getAttribute?.('src') || image.src || '').trim()
+  if (
+    typeof image.naturalWidth === 'number' &&
+    image.naturalWidth === 0 &&
+    image.naturalHeight === 0 &&
+    src &&
+    !src.startsWith('data:image/svg')
+  ) {
+    return false
+  }
+  return true
+}
 
 /**
  * 透明验证码常用浅色彩字；直接铺白底转灰度会让浅色字符接近背景。
@@ -38,16 +64,20 @@ export function normalizeTransparentCaptchaPixels(data: Uint8ClampedArray): bool
   return true
 }
 
-/** 读取页面当前图片像素，不请求图片 URL。 */
+/** 读取页面当前已渲染完成的图片像素，不二次请求图片 URL。 */
 export async function captureCaptchaImage(
   image: HTMLImageElement,
   options: CaptchaCanvasOptions = {},
 ): Promise<string> {
-  if (!image.complete && image.decode) await image.decode()
+  if (image.complete === false) {
+    throw new CaptchaImagePendingError()
+  }
 
   const width = image.naturalWidth || image.width || image.clientWidth
   const height = image.naturalHeight || image.height || image.clientHeight
-  if (width <= 0 || height <= 0) throw new Error('验证码图片尺寸无效')
+  if (!isCaptchaImageReady(image) || width <= 0 || height <= 0) {
+    throw new Error('验证码图片尺寸无效')
+  }
 
   const upscale = options.upscale ?? true
   const scale = upscale ? (width < 160 ? 3 : 2) : 1

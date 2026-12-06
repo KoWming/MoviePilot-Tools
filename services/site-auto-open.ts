@@ -114,11 +114,21 @@ async function scheduleCloseTabs(tabIds: number[], delayMinutes: number): Promis
   }
 }
 
+let activeOpenSitesTask: Promise<number> | null = null
+
 /** 立即打开全部启用站点（后台标签，分批），返回打开数量 */
-export async function openAllSites(
+export function openAllSites(
   reason: 'monthly' | 'interval' | 'manual' = 'manual',
 ): Promise<number> {
   void reason
+  if (activeOpenSitesTask) return activeOpenSitesTask
+  activeOpenSitesTask = runOpenAllSitesOnce().finally(() => {
+    activeOpenSitesTask = null
+  })
+  return activeOpenSitesTask
+}
+
+async function runOpenAllSitesOnce(): Promise<number> {
   const cfg = await loadSiteAutoOpenConfig()
   const sites = (await fetchSites()).filter(
     (s) => s.is_active !== false && !s.isDisabled && (s.url || s.domain),

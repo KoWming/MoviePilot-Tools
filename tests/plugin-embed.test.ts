@@ -12,6 +12,8 @@ describe('插件管理 iframe 门禁', () => {
   it('仅接受精确插件列表或插件详情路由', () => {
     expect(isPluginRouteHash('#/plugins?tab=installed')).toBe(true)
     expect(isPluginRouteHash('#/plugin/page/demo')).toBe(true)
+    expect(isPluginRouteHash('#/plugin-app/MoviePilotTools')).toBe(true)
+    expect(isPluginRouteHash('#/plugin-app/MoviePilotTools/main')).toBe(true)
     expect(isPluginRouteHash('#/plugin-tools')).toBe(false)
     expect(isPluginRouteHash('#/other/plugin')).toBe(false)
   })

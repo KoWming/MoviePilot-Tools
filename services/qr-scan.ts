@@ -1,5 +1,4 @@
 // 从二维码图片或页面 otpauth 链接解析 TOTP 密钥。
-import jsQR from 'jsqr'
 import { parseOtpauthUri } from './totp'
 
 export interface QrParseResult {
@@ -43,8 +42,9 @@ export function parseQrPayload(raw: string): QrParseResult | null {
   return null
 }
 
-/** 从 ImageData 解码二维码文本 */
-export function decodeQrFromImageData(imageData: ImageData): string | null {
+/** 从 ImageData 按需加载解码器并解析二维码文本 */
+export async function decodeQrFromImageData(imageData: ImageData): Promise<string | null> {
+  const { default: jsQR } = await import('jsqr')
   const code = jsQR(imageData.data, imageData.width, imageData.height, {
     inversionAttempts: 'dontInvert',
   })
@@ -69,7 +69,7 @@ export async function loadImageData(src: string): Promise<ImageData> {
 export async function decodeQrFromImageSrc(src: string): Promise<string | null> {
   try {
     const imageData = await loadImageData(src)
-    return decodeQrFromImageData(imageData)
+    return await decodeQrFromImageData(imageData)
   } catch {
     return null
   }

@@ -12,10 +12,11 @@
         <el-button
           type="primary"
           :loading="loading"
+          :disabled="lockRemainingSeconds > 0"
           class="pin-unlock-btn"
           @click="onSubmit"
         >
-          解锁
+          {{ lockRemainingSeconds > 0 ? `已锁定 (${lockRemainingSeconds}s)` : '解锁' }}
         </el-button>
         <el-alert
           v-if="error"
@@ -31,9 +32,9 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref } from 'vue'
 import PinInput from '../components/PinInput.vue'
-import { unlock } from '../services/credential'
+import { getPinLockoutStatus, unlock } from '../services/credential'
 
 const emit = defineEmits<{ (e: 'unlocked'): void }>()
 
@@ -42,13 +43,57 @@ const pinInputRef = ref<{ focus: () => void } | null>(null)
 const pin = ref('')
 const loading = ref(false)
 const error = ref('')
+const lockRemainingSeconds = ref(0)
+let lockTimer: ReturnType<typeof setInterval> | null = null
+
+function stopLockTimer(): void {
+  if (lockTimer) {
+    clearInterval(lockTimer)
+    lockTimer = null
+  }
+}
+
+async function syncLockoutState(): Promise<boolean> {
+  const status = await getPinLockoutStatus()
+  if (!status.locked) {
+    lockRemainingSeconds.value = 0
+    stopLockTimer()
+    return false
+  }
+  lockRemainingSeconds.value = status.remainingSeconds
+  error.value = `连续错误次数过多，请在 ${status.remainingSeconds} 秒后重试`
+  if (!lockTimer) {
+    lockTimer = setInterval(() => {
+      if (lockRemainingSeconds.value <= 1) {
+        lockRemainingSeconds.value = 0
+        error.value = ''
+        stopLockTimer()
+        nextTick(() => pinInputRef.value?.focus())
+      } else {
+        lockRemainingSeconds.value -= 1
+        error.value = `连续错误次数过多，请在 ${lockRemainingSeconds.value} 秒后重试`
+      }
+    }, 1000)
+  }
+  return true
+}
 
 onMounted(() => {
-  nextTick(() => pinInputRef.value?.focus())
+  void syncLockoutState().then((locked) => {
+    if (!locked) nextTick(() => pinInputRef.value?.focus())
+  })
+})
+
+onUnmounted(() => {
+  stopLockTimer()
 })
 
 async function onSubmit(): Promise<void> {
   if (loading.value) return
+  if (await syncLockoutState()) {
+    pin.value = ''
+    return
+  }
   if (pin.value.length < 6) {
     error.value = '请输入 6 位 PIN'
     return
@@ -60,12 +105,16 @@ async function onSubmit(): Promise<void> {
   loading.value = false
 
   if (!ok) {
-    error.value = 'PIN 错误，请重试'
     pin.value = ''
-    nextTick(() => pinInputRef.value?.focus())
+    if (!(await syncLockoutState())) {
+      const status = await getPinLockoutStatus()
+      error.value = `PIN 错误，还可尝试 ${status.remainingFreeAttempts} 次`
+      nextTick(() => pinInputRef.value?.focus())
+    }
     return
   }
 
+  stopLockTimer()
   emit('unlocked')
 }
 

@@ -67,4 +67,35 @@ describe('HTTP 认证刷新', () => {
 
     expect(mocks.clearActiveSession).toHaveBeenCalledTimes(1)
   })
+
+  it('普通权限拒绝 403 Forbidden 不清理登录会话，并提取 V3 message 错误', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      response(403, { success: false, message: 'Forbidden', data: null }),
+    )
+    const unauthorized = vi.fn()
+    onUnauthorized(unauthorized)
+
+    const result = await request('/api/v1/system/env')
+
+    expect(result.ok).toBe(false)
+    expect(result.status).toBe(403)
+    expect(result.error).toBe('Forbidden')
+    expect(mocks.clearActiveSession).not.toHaveBeenCalled()
+    expect(unauthorized).not.toHaveBeenCalled()
+  })
+
+  it('422 校验错误提取首条字段说明', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      response(422, {
+        success: false,
+        message: '请求参数不正确',
+        data: [{ location: ['body', 'id'], message: 'Field required', error_type: 'missing' }],
+      }),
+    )
+
+    const result = await request('/api/v1/user/', { method: 'PUT', body: {} })
+
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe('请求参数不正确：Field required')
+  })
 })

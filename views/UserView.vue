@@ -367,14 +367,16 @@ import {
 } from '@mdi/js'
 import {
   loadUser,
-  updateUserInfo,
+  updateCurrentUserProfile,
   fetchSystemEnv,
+  fetchPublicSystemGlobal,
   unwrapSystemEnv,
   extractGithubToken,
   fetchLatestSoftwareVersion,
   fetchLatestFrontendVersion,
   formatVersionWithLatest,
 } from '../services/user'
+import { maybeFetchDailyWallpaper } from '../core/theme'
 import { fetchSites, fetchSupporting, hasCookieDiff, hasUADiff } from '../services/site-manage'
 import {
   logout,
@@ -497,10 +499,16 @@ const frontendVersionDisplay = computed(() =>
 
 async function fetchSubscriptions(name: string): Promise<void> {
   try {
-    const res = await api.get<Array<{ type?: string }>>(
+    const res = await api.get<unknown>(
       `/api/v1/subscribe/user/${encodeURIComponent(name)}`,
     )
-    const list = res.ok && Array.isArray(res.data) ? res.data : []
+    const payload = res.data as { success?: boolean; data?: unknown } | null
+    const list: Array<{ type?: string }> =
+      res.ok && Array.isArray(res.data)
+        ? (res.data as Array<{ type?: string }>)
+        : res.ok && payload?.success !== false && Array.isArray(payload?.data)
+          ? (payload.data as Array<{ type?: string }>)
+          : []
     movieCount.value = list.filter((it) => it.type === '电影').length
     tvCount.value = list.filter((it) => it.type === '电视剧').length
   } catch {
@@ -541,16 +549,23 @@ async function fetchSiteStats(): Promise<void> {
 /** 仅内存持有，供后台版本检查使用，不落盘 */
 let githubTokenMem = ''
 
-/** 主路径：当前版本字段（本地 MP 接口，通常很快） */
+/** 主路径：当前版本字段（管理员读 /system/env，普通用户回退 /system/global） */
 async function loadEnvBasics(): Promise<void> {
   try {
     const env = await fetchSystemEnv()
     const data = unwrapSystemEnv(env) as Record<string, string> | null
     if (data) {
-      stats.systemVersion = data.VERSION || ''
+      stats.systemVersion = data.VERSION || data.BACKEND_VERSION || ''
       stats.frontendVersion = data.FRONTEND_VERSION || ''
       stats.authVersion = data.AUTH_VERSION || ''
       stats.indexerVersion = data.INDEXER_VERSION || ''
+    }
+    if (!stats.systemVersion || !stats.frontendVersion) {
+      const pub = (await fetchPublicSystemGlobal()) as Record<string, string> | null
+      if (pub) {
+        stats.systemVersion = stats.systemVersion || pub.BACKEND_VERSION || pub.VERSION || ''
+        stats.frontendVersion = stats.frontendVersion || pub.FRONTEND_VERSION || ''
+      }
     }
     githubTokenMem = extractGithubToken(env)
   } catch {
@@ -562,8 +577,8 @@ async function loadEnvBasics(): Promise<void> {
 async function loadLatestVersions(): Promise<void> {
   try {
     const [latestSoftware, latestFrontend] = await Promise.all([
-      fetchLatestSoftwareVersion(),
-      fetchLatestFrontendVersion(githubTokenMem),
+      fetchLatestSoftwareVersion(stats.systemVersion),
+      fetchLatestFrontendVersion(githubTokenMem, stats.frontendVersion),
     ])
     stats.systemLatestVersion = latestSoftware || ''
     stats.frontendLatestVersion = latestFrontend || ''
@@ -620,6 +635,7 @@ async function onSwitchAccount(id: string): Promise<void> {
       return
     }
     ElMessage.success('已切换账号')
+    void maybeFetchDailyWallpaper(false)
     await refreshAll()
   } finally {
     switchingId.value = null
@@ -668,14 +684,17 @@ async function onSave(): Promise<void> {
   }
   saving.value = true
   try {
-    const ok = await updateUserInfo({ name: edit.name, email: edit.email })
-    if (ok) {
+    const outcome = await updateCurrentUserProfile(
+      { name: edit.name, email: edit.email },
+      user.value,
+    )
+    if (outcome.ok) {
       ElMessage.success('已保存')
       dialogVisible.value = false
       await loadUser()
       user.value = appState.user
     } else {
-      ElMessage.error('保存失败')
+      ElMessage.error(outcome.message || '保存失败')
     }
   } finally {
     saving.value = false

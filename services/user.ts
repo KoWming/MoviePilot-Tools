@@ -9,6 +9,7 @@ export async function fetchCurrentUser(): Promise<UserInfo | null> {
   if (!res.ok || !res.data) return null
   if (typeof res.data === 'object' && res.data !== null) {
     const obj = res.data as Record<string, unknown>
+    if (obj.success === false) return null
     if (obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
       return obj.data as UserInfo
     }
@@ -17,15 +18,92 @@ export async function fetchCurrentUser(): Promise<UserInfo | null> {
   return null
 }
 
+function readUserMutationError(data: unknown, fallback?: string): string {
+  if (data && typeof data === 'object') {
+    const obj = data as { message?: unknown; detail?: unknown }
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim()
+    if (typeof obj.detail === 'string' && obj.detail.trim()) return obj.detail.trim()
+  }
+  return fallback || '保存失败'
+}
+
+function isEnvelopeFailure(data: unknown): boolean {
+  return !!(data && typeof data === 'object' && (data as { success?: unknown }).success === false)
+}
+
+/**
+ * 更新当前登录用户资料：
+ * - 管理员合并当前用户完整字段后调用 `PUT /api/v1/user/`，防止未传字段被服务端默认值覆盖；
+ * - 普通用户未改名时优先调用 MoviePilot V3 自助接口 `PUT /api/v1/user/current`（仅提交允许的 `email`），
+ *   若服务端为 MoviePilot V2（返回 404/405）再回退 `PUT /api/v1/user/`。
+ */
+export async function updateCurrentUserProfile(
+  payload: Partial<UserInfo>,
+  currentUser?: UserInfo | null,
+): Promise<{ ok: boolean; message?: string }> {
+  const base = currentUser ?? appState.user ?? (await fetchCurrentUser())
+  const nextName = (payload.name ?? base?.name ?? '').trim()
+  const nextEmail = payload.email !== undefined ? payload.email : base?.email
+  const nameChanged = !!(base?.name && nextName && nextName !== base.name)
+
+  if (base && !base.is_superuser && !nameChanged) {
+    const selfRes = await api.put<unknown>('/api/v1/user/current', {
+      email: nextEmail || null,
+    })
+    if (selfRes.ok && !isEnvelopeFailure(selfRes.data)) {
+      return { ok: true }
+    }
+    if (selfRes.status !== 404 && selfRes.status !== 405) {
+      return { ok: false, message: readUserMutationError(selfRes.data, selfRes.error) }
+    }
+  }
+
+  const fullPayload: Record<string, unknown> = {
+    ...(base
+      ? {
+          id: base.id,
+          name: base.name,
+          email: base.email ?? null,
+          is_active: base.is_active ?? true,
+          is_superuser: !!base.is_superuser,
+          avatar: base.avatar ?? null,
+          is_otp: !!base.is_otp,
+          permissions: base.permissions ?? {},
+          settings: base.settings ?? {},
+        }
+      : {}),
+    ...payload,
+    ...(nextName ? { name: nextName } : {}),
+  }
+
+  const res = await api.put<unknown>('/api/v1/user/', fullPayload)
+  if (!res.ok || isEnvelopeFailure(res.data)) {
+    const fallbackMsg =
+      res.status === 403 && base && !base.is_superuser && nameChanged
+        ? '普通用户无权修改用户名，仅可更新邮箱'
+        : res.error
+    return { ok: false, message: readUserMutationError(res.data, fallbackMsg) }
+  }
+  return { ok: true }
+}
+
 /** MoviePilot 用户接口支持更新用户名和邮箱。 */
 export async function updateUserInfo(payload: Partial<UserInfo>): Promise<boolean> {
-  const res = await api.put('/api/v1/user/', payload)
-  return res.ok
+  return (await updateCurrentUserProfile(payload)).ok
 }
 
 export async function fetchSystemEnv(): Promise<Record<string, unknown> | null> {
   const res = await api.get<Record<string, unknown>>('/api/v1/system/env')
   return res.ok ? res.data : null
+}
+
+/** 查询非敏感全局设置（普通登录用户可读取当前后端与前端版本号）。 */
+export async function fetchPublicSystemGlobal(): Promise<Record<string, unknown> | null> {
+  const res = await api.get<Record<string, unknown>>('/api/v1/system/global', {
+    token: 'moviepilot',
+  })
+  if (!res.ok || !res.data) return null
+  return unwrapSystemEnv(res.data)
 }
 
 /** 解析 `/system/env` 响应体；存在 `data` 包裹时读取其内部值。 */
@@ -49,32 +127,43 @@ export function extractGithubToken(env: Record<string, unknown> | null): string 
   return raw.trim().replace(/^Bearer\s+/i, '')
 }
 
-/** 从 GitHub Releases 中按数值版本排序，优先返回最新 v2.x 标签。 */
-function pickLatestReleaseTag(list: unknown): string | null {
-  if (!Array.isArray(list) || list.length === 0) return null
-  const tags = list
-    .map((it) => {
-      if (!it || typeof it !== 'object') return ''
-      const tag = (it as { tag_name?: unknown }).tag_name
-      return typeof tag === 'string' ? tag.trim() : ''
-    })
-    .filter(Boolean)
-  if (!tags.length) return null
+/** 比较两个版本标签的数值部分（如 `v3.1.0` > `v2.9.9`）。 */
+export function compareVersionTags(a: string, b: string): number {
+  const pa = a.match(/\d+/g)?.map(Number) ?? []
+  const pb = b.match(/\d+/g)?.map(Number) ?? []
+  const n = Math.max(pa.length, pb.length)
+  for (let i = 0; i < n; i++) {
+    const da = pa[i] ?? 0
+    const db = pb[i] ?? 0
+    if (da !== db) return da - db
+  }
+  return 0
+}
 
-  const v2 = tags.filter((t) => /^v2\./i.test(t))
-  const pool = v2.length ? v2 : tags
+function isPreReleaseTag(tag: string, prereleaseFlag?: unknown): boolean {
+  if (prereleaseFlag === true) return true
+  return /-(?:alpha|beta|rc|dev)\b/i.test(tag)
+}
+
+/** 从 GitHub Releases 中过滤草稿与预发布标签，按数值版本返回最高正式版标签。 */
+export function pickLatestReleaseTag(list: unknown): string | null {
+  if (!Array.isArray(list) || list.length === 0) return null
+  const entries = list
+    .map((it) => {
+      if (!it || typeof it !== 'object') return null
+      const record = it as { tag_name?: unknown; draft?: unknown; prerelease?: unknown }
+      if (record.draft === true) return null
+      const tag = typeof record.tag_name === 'string' ? record.tag_name.trim() : ''
+      if (!tag || !/\d/.test(tag)) return null
+      return { tag, prerelease: isPreReleaseTag(tag, record.prerelease) }
+    })
+    .filter((item): item is { tag: string; prerelease: boolean } => !!item)
+  if (!entries.length) return null
+
+  const stable = entries.filter((item) => !item.prerelease).map((item) => item.tag)
+  const pool = stable.length ? stable : entries.map((item) => item.tag)
   try {
-    return [...pool].sort((a, b) => {
-      const pa = a.match(/\d+/g)?.map(Number) ?? []
-      const pb = b.match(/\d+/g)?.map(Number) ?? []
-      const n = Math.max(pa.length, pb.length)
-      for (let i = 0; i < n; i++) {
-        const da = pa[i] ?? 0
-        const db = pb[i] ?? 0
-        if (da !== db) return da - db
-      }
-      return 0
-    })[pool.length - 1]
+    return [...pool].sort(compareVersionTags)[pool.length - 1] ?? null
   } catch {
     return pool[0] || null
   }
@@ -97,6 +186,7 @@ function createTimeoutSignal(ms: number): { signal: AbortSignal; clear: () => vo
 
 async function readVersionCache(
   key: typeof STORAGE_KEYS.SOFTWARE_LATEST_CACHE | typeof STORAGE_KEYS.FRONTEND_LATEST_CACHE,
+  currentVersion?: string | null,
 ): Promise<string | null> {
   try {
     const cached = await storageGet<VersionLatestCache>(key)
@@ -105,6 +195,10 @@ async function readVersionCache(
       typeof cached.fetchedAt === 'number' &&
       Date.now() - cached.fetchedAt < VERSION_LATEST_CACHE_TTL_MS
     ) {
+      const cur = String(currentVersion || '').trim()
+      if (cur && /\d/.test(cur) && compareVersionTags(cached.version, cur) < 0) {
+        return null
+      }
       return cached.version
     }
   } catch {
@@ -129,8 +223,10 @@ async function writeVersionCache(
  * GET /api/v1/system/versions → 后端带 GITHUB_TOKEN 代理 GitHub MoviePilot releases
  * 失败/超时返回 null；结果缓存 6h
  */
-export async function fetchLatestSoftwareVersion(): Promise<string | null> {
-  const hit = await readVersionCache(STORAGE_KEYS.SOFTWARE_LATEST_CACHE)
+export async function fetchLatestSoftwareVersion(
+  currentVersion?: string | null,
+): Promise<string | null> {
+  const hit = await readVersionCache(STORAGE_KEYS.SOFTWARE_LATEST_CACHE, currentVersion)
   if (hit) return hit
 
   const { signal, clear } = createTimeoutSignal(VERSION_FETCH_TIMEOUT_MS)
@@ -168,8 +264,9 @@ export async function fetchLatestSoftwareVersion(): Promise<string | null> {
  */
 export async function fetchLatestFrontendVersion(
   githubToken?: string | null,
+  currentVersion?: string | null,
 ): Promise<string | null> {
-  const hit = await readVersionCache(STORAGE_KEYS.FRONTEND_LATEST_CACHE)
+  const hit = await readVersionCache(STORAGE_KEYS.FRONTEND_LATEST_CACHE, currentVersion)
   if (hit) return hit
 
   const { signal, clear } = createTimeoutSignal(VERSION_FETCH_TIMEOUT_MS)
@@ -219,6 +316,9 @@ export function formatVersionWithLatest(
   if (!lat) return { text: cur || '-', current: cur, latest: '', outdated: false }
   if (!cur) return { text: lat, current: '', latest: lat, outdated: false }
   if (cur === lat) return { text: cur, current: cur, latest: lat, outdated: false }
+  if (/\d/.test(cur) && /\d/.test(lat) && compareVersionTags(lat, cur) <= 0) {
+    return { text: cur, current: cur, latest: lat, outdated: false }
+  }
   return {
     text: `${cur} → ${lat}`,
     current: cur,

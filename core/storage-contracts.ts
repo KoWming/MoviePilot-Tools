@@ -93,7 +93,7 @@ export interface PublicStoreV1 {
     blacklist?: SiteBlacklistStoreEntry[]
     domainAliases?: SiteDomainAlias[]
   }
-  webEmbed?: Record<string, boolean>
+  webEmbed?: Record<string, boolean | string>
   navigation?: {
     lastView?: string
   }
@@ -114,7 +114,12 @@ export interface PublicStoreV1 {
     siteAutoOpenLastMonth?: string
   }
   transient?: {
-    pendingRoute?: string
+    pendingRoute?:
+      | string
+      | {
+          path?: string
+          query?: Record<string, string | undefined>
+        }
     filePickerView?: string
     ptDownloadTitle?: string
   }
@@ -141,6 +146,7 @@ export interface SiteBlacklistStoreEntry {
   name?: string
   blockLoginFill?: true
   blockCaptchaFill?: true
+  blockTotpFill?: true
   blockCredentialSavePrompt?: true
   createdAt?: string
   updatedAt?: string
@@ -208,7 +214,10 @@ export interface PrivateStoreV1 {
   security?: {
     pinSalt: string
     pinHash: string
+    pinKdf?: 'pbkdf2-sha256-600k'
     pinFrequency?: 'always'
+    failedAttempts?: number
+    lockUntil?: number
   }
 }
 

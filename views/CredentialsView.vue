@@ -4,7 +4,7 @@
         <div class="toolbar-row">
           <el-input
             v-model="searchKeyword"
-            placeholder="搜索站点名/用户名..."
+            :placeholder="currentTab === 'blacklist' ? '搜索黑名单名称/域名...' : '搜索站点名/用户名...'"
             size="small"
             clearable
             class="search-input"
@@ -234,7 +234,17 @@
                 <span v-else>{{ avatarChar(item) }}</span>
               </div>
               <div class="site-details">
-                <div class="site-name" :title="displayName(item)">{{ displayName(item) }}</div>
+                <div class="site-name-row">
+                  <div class="site-name" :title="displayName(item)">{{ displayName(item) }}</div>
+                  <span
+                    v-if="isCredBlockedByBlacklist(item)"
+                    class="cred-blocked-badge"
+                    title="当前站点已被黑名单拦截登录自动填充，点击查看或修改规则"
+                    @click.stop="openBlacklistForCred(item)"
+                  >
+                    已拉黑
+                  </span>
+                </div>
                 <div
                   class="site-domain link-style"
                   :title="item.domain"
@@ -303,7 +313,7 @@
                       <el-dropdown-item command="add-to-blacklist">
                         <div class="dropdown-item-content">
                           <svg viewBox="0 0 24 24" width="14" height="14" class="mr-1"><path :d="mdiShieldOffOutline" /></svg>
-                          加入黑名单
+                          {{ findExactBlacklistForCred(item) ? '黑名单规则' : '加入黑名单' }}
                         </div>
                       </el-dropdown-item>
                       <el-dropdown-item command="delete" class="delete-menu-item">
@@ -356,25 +366,72 @@
         <div v-else class="pt-cards">
           <div v-for="item in filteredBlacklist" :key="item.id" class="bl-card">
             <div class="card-main">
-              <div class="site-avatar" :style="{ background: avatarBg(item.domain) }">
-                <span>{{ (item.name || item.domain || '?').charAt(0).toUpperCase() }}</span>
+              <div
+                class="site-avatar"
+                :class="{
+                  'has-icon': !isPrivateHost(item.domain) && !!credIconMap[iconDomainOf(item.domain)],
+                  'is-private': isPrivateHost(item.domain),
+                }"
+                :style="
+                  credIconMap[iconDomainOf(item.domain)] || isPrivateHost(item.domain)
+                    ? undefined
+                    : { background: avatarBg(item.domain) }
+                "
+              >
+                <svg
+                  v-if="isPrivateHost(item.domain)"
+                  viewBox="0 0 24 24"
+                  width="21"
+                  height="21"
+                  class="private-site-icon"
+                  aria-label="内网站点"
+                >
+                  <path :d="mdiServerNetwork" />
+                </svg>
+                <img
+                  v-else-if="credIconMap[iconDomainOf(item.domain)]"
+                  :src="credIconMap[iconDomainOf(item.domain)]"
+                  class="site-icon-img"
+                  alt=""
+                  :data-domain="iconDomainOf(item.domain)"
+                  @error="onCredIconError"
+                />
+                <span v-else>{{ blacklistAvatarChar(item) }}</span>
               </div>
               <div class="site-details">
-                <div class="site-name" :title="item.name || displayDomain(item.domain)">
-                  {{ item.name || displayDomain(item.domain) }}
+                <div class="site-name" :title="item.name || displayBlacklistText(item.domain)">
+                  {{ item.name || displayBlacklistText(item.domain) }}
                 </div>
                 <div
-                  class="site-domain link-style"
+                  class="site-domain"
+                  :class="{ 'link-style': !isWildcardBlacklist(item.domain) }"
                   :title="item.domain"
-                  @click="openSite(item.domain)"
+                  @click="!isWildcardBlacklist(item.domain) && openSite(item.domain)"
                 >
-                  <svg viewBox="0 0 24 24" width="11" height="11" class="domain-icon">
+                  <svg
+                    v-if="!isWildcardBlacklist(item.domain)"
+                    viewBox="0 0 24 24"
+                    width="11"
+                    height="11"
+                    class="domain-icon"
+                  >
                     <path :d="mdiOpenInNew" />
                   </svg>
-                  <span class="domain-text">{{ displayDomain(item.domain) }}</span>
+                  <span class="domain-text">{{ displayBlacklistText(item.domain) }}</span>
                 </div>
               </div>
               <div class="card-actions">
+                <el-button
+                  size="small"
+                  text
+                  class="action-btn"
+                  title="编辑黑名单规则"
+                  @click="openBlacklistDialog(item)"
+                >
+                  <svg viewBox="0 0 24 24" width="15" height="15">
+                    <path :d="mdiPencil" />
+                  </svg>
+                </el-button>
                 <el-dropdown
                   trigger="click"
                   popper-class="pt-cred-dropdown"
@@ -411,12 +468,12 @@
             <div class="bl-info-row">
               <div class="bl-tags">
                 <el-tag
-                  v-if="item.blockLoginFill !== false"
+                  v-if="item.blockLoginFill"
                   size="small"
                   type="warning"
                   effect="plain"
                   class="bl-tag"
-                  title="禁止登录填充"
+                  title="拦截登录凭据自动填充"
                 >
                   <svg viewBox="0 0 24 24" width="12" height="12" class="bl-tag-icon">
                     <path :d="mdiLoginVariant" />
@@ -429,7 +486,7 @@
                   type="danger"
                   effect="plain"
                   class="bl-tag"
-                  title="禁止验证码填充"
+                  title="拦截图片验证码自动填充"
                 >
                   <svg viewBox="0 0 24 24" width="12" height="12" class="bl-tag-icon">
                     <path :d="mdiRobotOutline" />
@@ -437,12 +494,25 @@
                   验证码
                 </el-tag>
                 <el-tag
-                  v-if="item.blockCredentialSavePrompt !== false"
+                  v-if="item.blockTotpFill"
+                  size="small"
+                  type="primary"
+                  effect="plain"
+                  class="bl-tag"
+                  title="拦截两步验证自动填充"
+                >
+                  <svg viewBox="0 0 24 24" width="12" height="12" class="bl-tag-icon">
+                    <path :d="mdiShieldKeyOutline" />
+                  </svg>
+                  两步验证
+                </el-tag>
+                <el-tag
+                  v-if="item.blockCredentialSavePrompt"
                   size="small"
                   type="info"
                   effect="plain"
                   class="bl-tag"
-                  title="禁止保存凭据提示"
+                  title="拦截保存凭据提示"
                 >
                   <svg viewBox="0 0 24 24" width="12" height="12" class="bl-tag-icon">
                     <path :d="mdiKeyOutline" />
@@ -746,19 +816,51 @@
               class="mp-sub-control"
             />
           </el-form-item>
-          <el-form-item label="域名" required>
+          <el-form-item label="域名 / 地址" required>
             <el-input
               v-model="blForm.domain"
               size="small"
-              placeholder="必填，需含 http:// 或 https:// 前缀"
+              placeholder="支持 example.com、*.example.com、192.168.1.10:8080 或完整网址"
               class="mp-sub-control"
+              @blur="onBlacklistDomainBlur"
             />
+            <div class="fetch-site-row">
+              <el-button
+                type="primary"
+                plain
+                size="small"
+                :loading="fetchingCurrentSite"
+                @click="fetchCurrentSiteForBlacklist"
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" class="fetch-site-icon">
+                  <path :d="mdiWeb" />
+                </svg>
+                获取当前站点
+              </el-button>
+              <span class="fetch-site-hint">
+                指定端口时仅拦截对应端口；填写父域或 *.example.com 时涵盖下级子域
+              </span>
+            </div>
           </el-form-item>
-          <el-form-item label="规则">
+          <el-form-item>
+            <template #label>
+              <div class="bl-rule-label-row">
+                <span>拦截规则</span>
+                <div class="bl-rule-presets">
+                  <button type="button" class="bl-preset-btn" @click="applyBlacklistPreset('all')">
+                    全选拦截
+                  </button>
+                  <button type="button" class="bl-preset-btn" @click="applyBlacklistPreset('prompt-only')">
+                    仅禁提示
+                  </button>
+                </div>
+              </div>
+            </template>
             <div class="mp-sub-checks mp-sub-checks-col">
-              <el-checkbox v-model="blForm.blockLoginFill">拦截登录填充</el-checkbox>
-              <el-checkbox v-model="blForm.blockCaptchaFill">拦截验证码填充</el-checkbox>
-              <el-checkbox v-model="blForm.blockCredentialSavePrompt">拦截保存提示</el-checkbox>
+              <el-checkbox v-model="blForm.blockLoginFill">拦截登录凭据填充</el-checkbox>
+              <el-checkbox v-model="blForm.blockCaptchaFill">拦截图片验证码填充</el-checkbox>
+              <el-checkbox v-model="blForm.blockTotpFill">拦截两步验证填充</el-checkbox>
+              <el-checkbox v-model="blForm.blockCredentialSavePrompt">拦截保存凭据提示</el-checkbox>
             </div>
           </el-form-item>
         </el-form>
@@ -814,6 +916,14 @@ import type {
   PtCredential,
   SiteBlacklistEntry,
 } from '../core/types'
+import {
+  blacklistScopeKey,
+  displayBlacklistDomain,
+  hasAnyBlacklistRule,
+  mergeBlacklistEntries,
+  parseBlacklistInput,
+  resolveBlacklistPolicy,
+} from '../core/blacklist'
 import { ElMessage, confirmAction, confirmDelete, promptPassword, promptText } from '../utils/ui'
 import { downloadText } from '../utils/file'
 import {
@@ -885,6 +995,7 @@ const blForm = ref({
   name: '',
   blockLoginFill: true,
   blockCaptchaFill: false,
+  blockTotpFill: false,
   blockCredentialSavePrompt: true,
 })
 
@@ -901,18 +1012,64 @@ function getCategory(item: PtCredential): CredentialCategory {
 }
 
 /**
- * 列表展示域名：只显示主机名，不带 http(s):// 前缀
- * 与两步验证 TotpView.displayDomain 同一规则
+ * 列表展示域名：保留显式非默认端口（如内网 192.168.1.10:8080），不带 http(s):// 前缀
  */
 function displayDomain(raw?: string): string {
   const input = (raw || '').trim()
   if (!input) return ''
   try {
     const withProto = /^https?:\/\//i.test(input) ? input : `https://${input}`
-    return new URL(withProto).hostname.replace(/^\./, '') || input
+    const u = new URL(withProto)
+    const host = u.hostname.replace(/^\./, '')
+    if (!host) return input
+    return u.port ? `${host}:${u.port}` : host
   } catch {
     return input.replace(/^https?:\/\//i, '').split('/')[0]
   }
+}
+
+function iconDomainOf(raw?: string): string {
+  const input = (raw || '').trim()
+  if (!input || input.startsWith('*.')) return ''
+  return displayDomain(input)
+}
+
+function displayBlacklistText(raw?: string): string {
+  return displayBlacklistDomain(raw)
+}
+
+function isWildcardBlacklist(raw?: string): boolean {
+  return (raw || '').trim().startsWith('*.')
+}
+
+function blacklistAvatarChar(item: SiteBlacklistEntry): string {
+  const label = (item.name || displayBlacklistDomain(item.domain) || '?').replace(/^\*\./, '')
+  return (label.charAt(0) || '?').toUpperCase()
+}
+
+function findExactBlacklistForCred(item: PtCredential): SiteBlacklistEntry | undefined {
+  const credKey = blacklistScopeKey(item.domain)
+  if (!credKey) return undefined
+  return blacklist.value.find((b) => blacklistScopeKey(b.domain) === credKey)
+}
+
+function isCredBlockedByBlacklist(item: PtCredential): boolean {
+  if (!blacklist.value.length || !item.domain) return false
+  return resolveBlacklistPolicy(blacklist.value, item.domain).blockLoginFill
+}
+
+function openBlacklistForCred(item: PtCredential): void {
+  const exact = findExactBlacklistForCred(item)
+  if (exact) {
+    openBlacklistDialog(exact)
+    return
+  }
+  const policy = resolveBlacklistPolicy(blacklist.value, item.domain)
+  if (policy.entries[0]) {
+    openBlacklistDialog(policy.entries[0])
+    return
+  }
+  addCredToBlacklist(item)
 }
 
 function displayName(item: PtCredential): string {
@@ -1060,14 +1217,21 @@ const filteredBlacklist = computed(() => {
 })
 
 async function loadCredIcons(): Promise<void> {
-  const inputs = creds.value
+  const credInputs = creds.value
     .filter((c) => !isPrivateCredential(c))
     .map((c) => ({
-      domain: displayDomain(c.domain),
+      domain: iconDomainOf(c.domain),
       name: c.name,
       url: c.domain,
     }))
-    .filter((x) => x.domain && x.domain.includes('.'))
+  const blInputs = blacklist.value
+    .filter((b) => !isPrivateHost(b.domain) && !isWildcardBlacklist(b.domain))
+    .map((b) => ({
+      domain: iconDomainOf(b.domain),
+      name: b.name,
+      url: b.domain,
+    }))
+  const inputs = [...credInputs, ...blInputs].filter((x) => x.domain && x.domain.includes('.'))
   if (!inputs.length) {
     credIconMap.value = {}
     return
@@ -1494,31 +1658,22 @@ async function toggleCategory(item: PtCredential) {
   ElMessage.success(`已移到${categoryLabel(next)}`)
 }
 
-async function addCredToBlacklist(item: PtCredential) {
-  const host = hostnameOf(item.domain)
-  const exists = blacklist.value.some((b) => hostnameOf(b.domain) === host)
-  if (exists) {
-    ElMessage.info('该域名已在黑名单中')
-    currentTab.value = 'blacklist'
+function addCredToBlacklist(item: PtCredential) {
+  const existing = findExactBlacklistForCred(item)
+  if (existing) {
+    openBlacklistDialog(existing)
     return
   }
-  const now = new Date().toISOString()
-  const domainWithPrefix = ensureHttpPrefix(item.domain)
-  const entry: SiteBlacklistEntry = {
-    id: crypto.randomUUID(),
-    domain: domainWithPrefix,
-    name: item.name || host || domainWithPrefix,
+  editingBlId.value = null
+  blForm.value = {
+    domain: item.domain,
+    name: displayName(item),
     blockLoginFill: true,
     blockCaptchaFill: false,
+    blockTotpFill: false,
     blockCredentialSavePrompt: true,
-    createdAt: now,
-    updatedAt: now,
   }
-  const list = [...blacklist.value, entry]
-  await persistBlacklist(list)
-  blacklist.value = list
-  ElMessage.success('已加入黑名单')
-  currentTab.value = 'blacklist'
+  blDialogVisible.value = true
 }
 
 async function deleteCred(item: PtCredential) {
@@ -1537,11 +1692,12 @@ function openBlacklistDialog(item?: SiteBlacklistEntry) {
   if (item) {
     editingBlId.value = item.id
     blForm.value = {
-      domain: ensureHttpPrefix(item.domain),
+      domain: item.domain,
       name: item.name || '',
-      blockLoginFill: item.blockLoginFill !== false,
+      blockLoginFill: !!item.blockLoginFill,
       blockCaptchaFill: !!item.blockCaptchaFill,
-      blockCredentialSavePrompt: item.blockCredentialSavePrompt !== false,
+      blockTotpFill: !!item.blockTotpFill,
+      blockCredentialSavePrompt: !!item.blockCredentialSavePrompt,
     }
   } else {
     editingBlId.value = null
@@ -1549,11 +1705,64 @@ function openBlacklistDialog(item?: SiteBlacklistEntry) {
       domain: '',
       name: '',
       blockLoginFill: true,
-      blockCaptchaFill: false,
+      blockCaptchaFill: true,
+      blockTotpFill: true,
       blockCredentialSavePrompt: true,
     }
   }
   blDialogVisible.value = true
+}
+
+function applyBlacklistPreset(preset: 'all' | 'prompt-only') {
+  if (preset === 'all') {
+    blForm.value.blockLoginFill = true
+    blForm.value.blockCaptchaFill = true
+    blForm.value.blockTotpFill = true
+    blForm.value.blockCredentialSavePrompt = true
+  } else {
+    blForm.value.blockLoginFill = false
+    blForm.value.blockCaptchaFill = false
+    blForm.value.blockTotpFill = false
+    blForm.value.blockCredentialSavePrompt = true
+  }
+}
+
+async function fetchCurrentSiteForBlacklist(): Promise<void> {
+  if (fetchingCurrentSite.value) return
+  fetchingCurrentSite.value = true
+  try {
+    let [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+    if (!tab?.url || !/^https?:\/\//i.test(tab.url)) {
+      ;[tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+    }
+    if (!tab?.url || !/^https?:\/\//i.test(tab.url)) {
+      ElMessage.warning('当前活动标签页不是 http/https 站点')
+      return
+    }
+    const u = new URL(tab.url)
+    const origin = `${u.protocol}//${u.host}`
+    blForm.value.domain = origin
+    const fill = await resolveCredentialSiteFill(origin, tab.title)
+    blForm.value.name = fill.name || u.host
+    ElMessage.success(`已填入当前站点「${blForm.value.name}」`)
+  } catch (e) {
+    ElMessage.error(`获取当前站点失败：${String(e)}`)
+  } finally {
+    fetchingCurrentSite.value = false
+  }
+}
+
+async function onBlacklistDomainBlur(): Promise<void> {
+  const parsed = parseBlacklistInput(blForm.value.domain)
+  if (!parsed.ok || parsed.wildcard) return
+  const currentName = (blForm.value.name || '').trim()
+  if (currentName && currentName !== parsed.displayHost && currentName !== parsed.host) return
+  try {
+    const fill = await resolveCredentialSiteFill(parsed.normalizedDomain, currentName)
+    if (fill.name) blForm.value.name = fill.name
+  } catch {
+    /* 站点名称推断失败时保留用户输入 */
+  }
 }
 
 function resetBlForm() {
@@ -1562,33 +1771,37 @@ function resetBlForm() {
 
 async function saveBlacklistEntry() {
   const f = blForm.value
-  const parsed = parseDomainInput(f.domain)
-  if (!parsed.ok || !parsed.domain) {
-    ElMessage.warning('请填写合法域名，且必须以 http:// 或 https:// 开头')
+  const parsed = parseBlacklistInput(f.domain)
+  if (!parsed.ok) {
+    ElMessage.warning('请填写合法域名、内网地址或 *.example.com 通配符')
     return
   }
-  const host = parsed.host || hostnameOf(parsed.domain)
+  if (!hasAnyBlacklistRule(f)) {
+    ElMessage.warning('请至少勾选一项拦截规则')
+    return
+  }
   const duplicate = blacklist.value.some(
-    (b) => hostnameOf(b.domain) === host && b.id !== editingBlId.value,
+    (b) => blacklistScopeKey(b.domain) === parsed.scopeKey && b.id !== editingBlId.value,
   )
   if (duplicate) {
-    ElMessage.warning('该域名已在黑名单中')
+    ElMessage.warning('该域名或端口规则已在黑名单中')
     return
   }
   saving.value = true
   try {
     const now = new Date().toISOString()
     const list = [...blacklist.value]
-    const displayName = f.name.trim() || host || parsed.domain
+    const displayName = f.name.trim() || parsed.displayHost
     if (editingBlId.value) {
       const i = list.findIndex((b) => b.id === editingBlId.value)
       if (i >= 0) {
         list[i] = {
           ...list[i],
-          domain: parsed.domain,
+          domain: parsed.normalizedDomain,
           name: displayName,
           blockLoginFill: f.blockLoginFill,
           blockCaptchaFill: f.blockCaptchaFill,
+          blockTotpFill: f.blockTotpFill,
           blockCredentialSavePrompt: f.blockCredentialSavePrompt,
           updatedAt: now,
         }
@@ -1596,10 +1809,11 @@ async function saveBlacklistEntry() {
     } else {
       list.push({
         id: crypto.randomUUID(),
-        domain: parsed.domain,
+        domain: parsed.normalizedDomain,
         name: displayName,
         blockLoginFill: f.blockLoginFill,
         blockCaptchaFill: f.blockCaptchaFill,
+        blockTotpFill: f.blockTotpFill,
         blockCredentialSavePrompt: f.blockCredentialSavePrompt,
         createdAt: now,
         updatedAt: now,
@@ -1607,7 +1821,8 @@ async function saveBlacklistEntry() {
     }
     await persistBlacklist(list)
     blacklist.value = list
-    ElMessage.success('已保存')
+    void loadCredIcons()
+    ElMessage.success('黑名单规则已保存')
     blDialogVisible.value = false
   } finally {
     saving.value = false
@@ -1616,7 +1831,7 @@ async function saveBlacklistEntry() {
 
 async function removeBlacklist(item: SiteBlacklistEntry) {
   try {
-    await confirmAction(`确认从黑名单移除「${displayDomain(item.domain)}」？`, {
+    await confirmAction(`确认从黑名单移除「${displayBlacklistText(item.domain)}」？`, {
       title: '移除确认',
       kind: 'danger',
       confirmButtonText: '移除',
@@ -1780,10 +1995,12 @@ async function importCredentialsFile(item: PickedPageFile): Promise<void> {
     await Promise.all([savePtCredentials(list), saveCredentialGroups(groups)])
     creds.value = list
     credentialGroups.value = groups
-    if (Array.isArray(data.blacklist)) {
-      await persistBlacklist(data.blacklist)
-      blacklist.value = data.blacklist
+    if (Array.isArray(data.blacklist) && data.blacklist.length > 0) {
+      const mergedBl = mergeBlacklistEntries(blacklist.value, data.blacklist)
+      await persistBlacklist(mergedBl)
+      blacklist.value = mergedBl
     }
+    void loadCredIcons()
     ElMessage.success(
       result.source === 'legacy-credentials-v2'
         ? `已导入旧版加密备份中的 ${incoming.length} 条凭据`
@@ -2234,6 +2451,14 @@ onMounted(async () => {
   gap: 2px;
 }
 
+.site-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
 .site-name {
   font-size: 13px;
   font-weight: 600;
@@ -2241,7 +2466,54 @@ onMounted(async () => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+
+.cred-blocked-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: #dc2626;
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  cursor: pointer;
+}
+
+.cred-blocked-badge:hover {
+  background: rgba(239, 68, 68, 0.18);
+}
+
+.bl-rule-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   width: 100%;
+  gap: 8px;
+}
+
+.bl-rule-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bl-preset-btn {
+  border: 1px solid #cbd5e1;
+  background: transparent;
+  color: #475569;
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.bl-preset-btn:hover {
+  border-color: #16a34a;
+  color: #16a34a;
 }
 
 .site-domain {
@@ -2336,11 +2608,10 @@ onMounted(async () => {
 
 .bl-tags {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
   flex: 1;
-  overflow: hidden;
 }
 
 .bl-tag {
@@ -2538,6 +2809,22 @@ onMounted(async () => {
 
 :global(html[data-theme='dark']) .site-name {
   color: #e2e8f0;
+}
+
+:global(html[data-theme='dark']) .cred-blocked-badge {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+:global(html[data-theme='dark']) .bl-preset-btn {
+  border-color: #475569;
+  color: #94a3b8;
+}
+
+:global(html[data-theme='dark']) .bl-preset-btn:hover {
+  border-color: #4ade80;
+  color: #4ade80;
 }
 
 :global(html[data-theme='dark']) .site-domain,

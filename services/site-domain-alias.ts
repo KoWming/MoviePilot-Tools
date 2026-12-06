@@ -1,6 +1,9 @@
 import { getPublicStore, updatePublicStore } from '../core/store-repository'
 import type { SiteDomainAlias, SiteSupportingInfo } from '../core/types'
+import { domainsMatch, normalizeDomain } from '../utils/url'
 import { fetchSupportingSites } from './site-supporting'
+
+export { domainsMatch, normalizeDomain }
 
 export interface DomainAliasIndex {
   aliasesBySiteId: Map<string, string[]>
@@ -13,22 +16,6 @@ export async function fetchSupportingDomains(force = false): Promise<Record<stri
 
 function normalizeSiteId(value: string | number | undefined): string {
   return value == null ? '' : String(value).trim()
-}
-
-export function normalizeDomain(value: string): string {
-  const input = value.trim()
-  if (!input) return ''
-  try {
-    const source = /^[a-z][a-z\d+.-]*:\/\//i.test(input) ? input : `https://${input}`
-    return new URL(source).hostname.toLowerCase().replace(/^www\./, '')
-  } catch {
-    return input
-      .toLowerCase()
-      .replace(/^[a-z][a-z\d+.-]*:\/\//i, '')
-      .replace(/^www\./, '')
-      .split(/[/?#:]/, 1)[0]
-      .trim()
-  }
 }
 
 function addDomain(index: DomainAliasIndex, siteId: string, domain: string) {
@@ -82,18 +69,6 @@ export function findSiteIdsByDomain(index: DomainAliasIndex, host: string): stri
     }
   }
   return [...matched]
-}
-
-export function domainsMatch(host: string, domain: string): boolean {
-  const normalizedHost = normalizeDomain(host)
-  const normalizedDomain = normalizeDomain(domain)
-  return Boolean(
-    normalizedHost &&
-      normalizedDomain &&
-      (normalizedHost === normalizedDomain ||
-        normalizedHost.endsWith(`.${normalizedDomain}`) ||
-        normalizedDomain.endsWith(`.${normalizedHost}`)),
-  )
 }
 
 export async function loadCustomDomainAliases(): Promise<SiteDomainAlias[]> {

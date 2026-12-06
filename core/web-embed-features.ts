@@ -1,8 +1,12 @@
 // 网页内容脚本的功能开关。
-// 控制 content script 注入能力：PT 详情下载 / TOTP 填充 / 验证码识别
+// 控制 content script 注入能力：作用站点范围 / PT 详情下载 / TOTP 填充 / 验证码识别
 import { STORAGE_KEYS, storageGet, storageSet } from './storage'
 
+export type WebEmbedSiteScopeMode = 'all' | 'configured'
+
 export interface WebEmbedFeaturesConfig {
+  /** 网页增强作用范围：all 为全部网页（排除黑名单），configured 为仅关联站点生效 */
+  siteScopeMode: WebEmbedSiteScopeMode
   /** PT 站点种子详情页一键下载悬浮按钮 */
   torrentDetailDownloadEnabled: boolean
   /** 登录页 TOTP 自动填充 */
@@ -18,6 +22,7 @@ export interface WebEmbedFeaturesConfig {
 }
 
 export const DEFAULT_WEB_EMBED_FEATURES: WebEmbedFeaturesConfig = {
+  siteScopeMode: 'all',
   torrentDetailDownloadEnabled: true,
   totpAutoFillEnabled: false,
   captchaAutoFillEnabled: false,
@@ -26,11 +31,16 @@ export const DEFAULT_WEB_EMBED_FEATURES: WebEmbedFeaturesConfig = {
   pageKeepEnabled: false,
 }
 
+function normalizeSiteScopeMode(value: unknown): WebEmbedSiteScopeMode {
+  return value === 'configured' ? 'configured' : 'all'
+}
+
 export async function getWebEmbedFeaturesConfig(): Promise<WebEmbedFeaturesConfig> {
   const raw = await storageGet<Partial<WebEmbedFeaturesConfig>>(STORAGE_KEYS.WEB_EMBED_FEATURES)
   return {
     ...DEFAULT_WEB_EMBED_FEATURES,
     ...(raw || {}),
+    siteScopeMode: normalizeSiteScopeMode(raw?.siteScopeMode),
   }
 }
 
@@ -42,6 +52,7 @@ export async function saveWebEmbedFeaturesConfig(config: WebEmbedFeaturesConfig)
   const next: WebEmbedFeaturesConfig = {
     ...DEFAULT_WEB_EMBED_FEATURES,
     ...config,
+    siteScopeMode: normalizeSiteScopeMode(config.siteScopeMode),
   }
   await storageSet(STORAGE_KEYS.WEB_EMBED_FEATURES, next)
   await storageSet(STORAGE_KEYS.OCR_LOCAL_ENABLED, !!next.captchaOfflineOcrEnabled)

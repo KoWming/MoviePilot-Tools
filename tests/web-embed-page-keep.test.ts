@@ -21,8 +21,21 @@ import {
 describe('WEB 嵌入页面保持设置', () => {
   beforeEach(() => values.clear())
 
-  it('默认关闭，不改变原有站点管理启动行为', async () => {
-    expect((await getWebEmbedFeaturesConfig()).pageKeepEnabled).toBe(false)
+  it('默认关闭，且作用范围默认保持全部网页生效', async () => {
+    const cfg = await getWebEmbedFeaturesConfig()
+    expect(cfg.pageKeepEnabled).toBe(false)
+    expect(cfg.siteScopeMode).toBe('all')
+  })
+
+  it('支持保存仅关联站点生效模式并兼容非法值回退', async () => {
+    await saveWebEmbedFeaturesConfig({
+      ...DEFAULT_WEB_EMBED_FEATURES,
+      siteScopeMode: 'configured',
+    })
+    expect((await getWebEmbedFeaturesConfig()).siteScopeMode).toBe('configured')
+
+    values.set('virtual:webEmbed', { siteScopeMode: 'invalid-mode' })
+    expect((await getWebEmbedFeaturesConfig()).siteScopeMode).toBe('all')
   })
 
   it('开启时保存页面保持配置', async () => {

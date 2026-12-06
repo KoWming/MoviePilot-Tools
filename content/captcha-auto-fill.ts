@@ -1,20 +1,35 @@
 // 验证码 + TOTP 自动填充（content script）
 // 自动检测并填充 TOTP 和图片验证码，支持识别提示与结果纠正。
-import { recognizeCaptcha, upsertCorrection } from '../services/captcha'
-import { generateTotp } from '../services/totp'
-import { getWebEmbedFeaturesConfig } from '../core/web-embed-features'
-import type { TotpSite } from '../core/types'
-import { loadBlacklist } from '../services/credential'
-import { loadSites } from '../services/totp'
+import { MSG, sendMessage } from '../core/bus'
+import type { EffectiveBlacklistPolicy } from '../core/blacklist'
+import type { WebEmbedFeaturesConfig } from '../core/web-embed-features'
 import {
-  buildDomainAliasIndex,
-  domainsMatch,
-  findSiteIdsByDomain,
-  loadCustomDomainAliases,
-} from '../services/site-domain-alias'
-import { getPublicStore } from '../core/store-repository'
-import { captureCaptchaImage } from './captcha-image'
-import { fetchSupportingFromBackground } from './site-supporting'
+  detectCaptchaCandidate,
+  elementMatchesCaptchaKeywords,
+  findTotpTarget,
+  getCaptchaImageSrc,
+  getInputOwnText,
+  isExcludedCaptchaImage,
+  isExcludedCaptchaInput,
+  isImageCaptchaSemanticText,
+  isLikelyCaptchaImage,
+  isSearchLikeInput,
+  isTotpSemanticText,
+  isTotpTargetInput,
+  isUnlikelyCaptchaGeometry,
+  isVisibleElement,
+  SEARCH_LIKE_KEYWORDS_REGEX,
+  srcContainsCaptchaKeywords,
+  type DetectedCaptchaCandidate,
+  type TotpTarget,
+} from './auto-fill-matcher'
+import {
+  CaptchaImagePendingError,
+  captureCaptchaImage,
+  isCaptchaImageReady,
+} from './captcha-image'
+
+export { isImageCaptchaSemanticText, isTotpSemanticText, SEARCH_LIKE_KEYWORDS_REGEX }
 
 const TAG = '[MP TOTP/Captcha]'
 
@@ -26,16 +41,6 @@ const TOTP_DOM_DEBOUNCE_MS = 350
 // 等待输入框的备用轮询间隔（主路径靠 mutation / focus）
 const TOTP_INPUT_POLL_MS = 1200
 
-const TOTP_INPUT_IDS = [
-  'otpCode', 'otp_code', 'otp-code', 'totp', 'twoFactorCode', 'two_factor_code',
-  'authenticator_code', 'verify_code', '2fa', 'twofa',
-]
-const TOTP_INPUT_NAMES = [
-  '2fa_secret', 'two_factor_code', 'two_step_code', 'twostep_code', 'verify_code',
-  'otp', 'totp', 'two_factor', '2fa', 'twofa', 'twostep', 'otp_code', '2fa_code', 'form_item__2fa',
-]
-
-type TotpTarget = HTMLInputElement | HTMLInputElement[]
 type TotpProcessResult = 'filled' | 'wait_input' | 'stop' | 'busy'
 
 let totpFilled = false
@@ -47,34 +52,80 @@ let totpObserver: MutationObserver | null = null
 let totpDomDebounce: ReturnType<typeof setTimeout> | null = null
 let totpUrlListenerBound = false
 let totpFocusListenerBound = false
+let totpWakeupListenerBound = false
 let totpStopped = false
 
-// 缓存站点列表 / 匹配结果 / 黑名单，避免每次重试读 storage、刷日志
-let cachedSites: TotpSite[] | null = null
-let cachedMatchedSite: TotpSite | null | undefined = undefined // undefined = 未判定
-let cachedBlacklisted: boolean | null = null
-let loggedNoSites = false
+// 缓存后台下发的站点匹配态与黑名单策略，不在内容脚本持有任何 TOTP 密钥
+let cachedMatchedSiteName: string | null | undefined = undefined // undefined = 未判定
+let cachedBlacklistPolicy: EffectiveBlacklistPolicy | null = null
+let cachedTheme = 'auto'
 let loggedNoMatch = false
 let loggedWaitInput = false
-let loggedCandidates = false
 
 function log(...args: unknown[]): void {
   console.log(TAG, ...args)
 }
 
-export function initCaptchaAutoFill(): void {
-  void bootstrap()
+export interface InitCaptchaAutoFillOptions {
+  config?: WebEmbedFeaturesConfig
+  blacklistPolicy?: EffectiveBlacklistPolicy
+  theme?: string
+  totpMatch?: {
+    matched: boolean
+    siteName?: string
+  }
 }
 
-async function bootstrap(): Promise<void> {
-  const cfg = await getWebEmbedFeaturesConfig()
+interface RemoteBootstrapLite {
+  config: WebEmbedFeaturesConfig
+  blacklistPolicy: EffectiveBlacklistPolicy
+  theme: string
+  totpMatch: {
+    matched: boolean
+    siteName?: string
+  }
+}
+
+export function initCaptchaAutoFill(options?: InitCaptchaAutoFillOptions): void {
+  void bootstrap(options)
+}
+
+async function fetchBootstrapFromBackground(): Promise<RemoteBootstrapLite | null> {
+  try {
+    return await sendMessage<RemoteBootstrapLite>(MSG.CONTENT_BOOTSTRAP, { url: location.href })
+  } catch {
+    return null
+  }
+}
+
+async function bootstrap(options?: InitCaptchaAutoFillOptions): Promise<void> {
+  let cfg = options?.config
+  if (options?.blacklistPolicy) cachedBlacklistPolicy = options.blacklistPolicy
+  if (options?.theme) cachedTheme = options.theme
+  if (options?.totpMatch) {
+    cachedMatchedSiteName = options.totpMatch.matched ? options.totpMatch.siteName || location.hostname : null
+  }
+
+  if (!cfg || !cachedBlacklistPolicy) {
+    const remote = await fetchBootstrapFromBackground()
+    if (!remote) return
+    cfg = remote.config
+    cachedBlacklistPolicy = remote.blacklistPolicy
+    cachedTheme = remote.theme
+    cachedMatchedSiteName = remote.totpMatch.matched ? remote.totpMatch.siteName || location.hostname : null
+  }
+
   log('WEB 嵌入配置', {
+    siteScopeMode: cfg.siteScopeMode,
     totpAutoFillEnabled: cfg.totpAutoFillEnabled,
     captchaAutoFillEnabled: cfg.captchaAutoFillEnabled,
   })
   if (cfg.totpAutoFillEnabled) {
-    // 快速判定：无站点/无匹配则立刻停，不进入重试循环
-    await kickoffTotpAutoFill()
+    if (await isTotpBlockedForHost()) {
+      log('当前站点已开启两步验证黑名单拦截，跳过两步验证监听')
+    } else {
+      await kickoffTotpAutoFill()
+    }
   }
   if (cfg.captchaAutoFillEnabled) {
     if (await isCaptchaBlockedForHost()) {
@@ -85,32 +136,46 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-async function isCaptchaBlockedForHost(): Promise<boolean> {
-  if (cachedBlacklisted != null) return cachedBlacklisted
-  try {
-    const list = await loadBlacklist()
-    const host = location.hostname.toLowerCase().replace(/^www\./, '')
-    // 仅当条目显式开启 blockCaptchaFill 时拦截
-    cachedBlacklisted = list.some((e) => {
-      if (e?.blockCaptchaFill !== true) return false
-      const d = (e.domain || '').toLowerCase().trim().replace(/^www\./, '')
-      if (!d) return false
-      return d === host || host.endsWith('.' + d) || d.endsWith('.' + host)
-    })
-  } catch {
-    cachedBlacklisted = false
+async function getHostBlacklistPolicy(): Promise<EffectiveBlacklistPolicy> {
+  if (cachedBlacklistPolicy) return cachedBlacklistPolicy
+  const remote = await fetchBootstrapFromBackground()
+  if (remote) {
+    cachedBlacklistPolicy = remote.blacklistPolicy
+    cachedTheme = remote.theme
+    if (cachedMatchedSiteName === undefined) {
+      cachedMatchedSiteName = remote.totpMatch.matched ? remote.totpMatch.siteName || location.hostname : null
+    }
+    return cachedBlacklistPolicy
   }
-  return cachedBlacklisted
+  cachedBlacklistPolicy = {
+    matched: false,
+    entries: [],
+    blockLoginFill: false,
+    blockCaptchaFill: false,
+    blockTotpFill: false,
+    blockCredentialSavePrompt: false,
+  }
+  return cachedBlacklistPolicy
+}
+
+async function isCaptchaBlockedForHost(): Promise<boolean> {
+  return (await getHostBlacklistPolicy()).blockCaptchaFill
+}
+
+async function isTotpBlockedForHost(): Promise<boolean> {
+  return (await getHostBlacklistPolicy()).blockTotpFill
 }
 
 // 首次启动：无站点/无匹配则停；仅「等输入框」时挂轻量监听
 async function kickoffTotpAutoFill(): Promise<void> {
-  // SPA 路由变化始终监听（即使当前页未匹配站点）
+  if (await isTotpBlockedForHost()) return
+  // SPA 路由变化监听（仅未拉黑站点挂载）
   setupTotpUrlChangeListener()
   const result = await processTotp()
   if (result === 'filled' || result === 'stop') return
   // wait_input：输入框可能后出，再挂轻量监听
   setupTotpFocusListener()
+  setupTotpStepWakeupListener()
   setupTotpDomObserver()
   startTotpInputPolling()
 }
@@ -159,15 +224,15 @@ function clearTotpTimersOnly(): void {
 }
 
 function resetTotpAutoFill(): void {
-  if (totpFilled) return
-  // URL 变化：清空匹配缓存与停止态，重新快速判定
+  if (totpFilled && !/login|signin|sign-in|auth|mfa|2fa|totp|verify/i.test(location.href)) return
+  // URL 变化：清空匹配缓存与停止态，重新向后台确认当前页面状态
+  totpFilled = false
   totpInputWaitCount = 0
   totpStopped = false
-  cachedMatchedSite = undefined
-  cachedBlacklisted = null
+  cachedMatchedSiteName = undefined
+  cachedBlacklistPolicy = null
   loggedNoMatch = false
   loggedWaitInput = false
-  loggedCandidates = false
   clearTotpTimersOnly()
   void kickoffTotpAutoFill()
 }
@@ -187,55 +252,29 @@ function scheduleTotpAttempt(reason: 'poll' | 'dom' | 'focus'): void {
   })()
 }
 
-async function loadTotpSites(): Promise<TotpSite[]> {
-  if (cachedSites) return cachedSites
-  try {
-    const list = await loadSites()
-    if (Array.isArray(list)) {
-      cachedSites = list
-      return list
-    }
-  } catch (error) {
-    log('读取统一 TOTP 私有仓失败', error)
-  }
-  cachedSites = []
-  return cachedSites
-}
-
 async function processTotp(): Promise<TotpProcessResult> {
   if (totpFilled || totpStopped) return 'stop'
   if (isTotpProcessing) return 'busy'
 
   isTotpProcessing = true
   try {
-    if (await isCaptchaBlockedForHost()) {
-      log('当前站点在黑名单中，跳过两步验证码自动填充')
+    if (await isTotpBlockedForHost()) {
+      log('当前站点已开启两步验证黑名单拦截，跳过两步验证码自动填充')
       stopTotpAutoFill()
       return 'stop'
     }
 
-    const sites = await loadTotpSites()
-    if (!sites.length) {
-      if (!loggedNoSites) {
-        log('未配置 TOTP 站点，跳过两步验证填充')
-        loggedNoSites = true
-      }
-      stopTotpAutoFill()
-      return 'stop'
+    if (cachedMatchedSiteName === undefined) {
+      const remote = await fetchBootstrapFromBackground()
+      cachedMatchedSiteName = remote?.totpMatch.matched
+        ? remote.totpMatch.siteName || location.hostname
+        : null
     }
-
-    if (cachedMatchedSite === undefined) {
-      cachedMatchedSite = await matchTotpSite(sites)
-    }
-    const site = cachedMatchedSite
-    if (!site) {
+    const siteName = cachedMatchedSiteName
+    if (!siteName) {
       if (!loggedNoMatch) {
-        log('当前页面未匹配到 TOTP 站点:', location.hostname, {
-          configured: sites.map((s) => ({ name: s.name, domain: s.domain, url: s.url })),
-        })
         loggedNoMatch = true
       }
-      // 无匹配站点：无需继续找输入框
       stopTotpAutoFill()
       return 'stop'
     }
@@ -243,7 +282,7 @@ async function processTotp(): Promise<TotpProcessResult> {
     const target = findTotpTarget()
     if (!target) {
       if (!loggedWaitInput) {
-        log('已匹配站点，等待两步验证输入框出现…', site.name)
+        log('已匹配站点，等待两步验证输入框出现')
         loggedWaitInput = true
       }
       return 'wait_input'
@@ -257,23 +296,34 @@ async function processTotp(): Promise<TotpProcessResult> {
         stopTotpAutoFill()
         return 'stop'
       }
-      log('两步验证输入框已有非验证码值，将覆盖填充')
-      setInputValue(target, '')
+      log('两步验证候选框已有非空内容，跳过自动覆盖')
+      return 'wait_input'
     }
     if (Array.isArray(target)) {
-      const joined = target.map((i) => i.value || '').join('')
+      const joined = target.map((i) => (i.value || '').trim()).join('')
       if (/^\d{6}$/.test(joined)) {
         totpFilled = true
         stopTotpAutoFill()
         return 'stop'
       }
+      if (joined.length > 0) {
+        return 'wait_input'
+      }
     }
 
-    const code = await generateTotp(site.secret)
+    const generated = await sendMessage<{ code?: string; siteName?: string } | null>(
+      MSG.TOTP_GENERATE_FOR_TAB,
+      { url: location.href },
+    )
+    const code = (generated?.code || '').trim()
+    if (!code) {
+      stopTotpAutoFill()
+      return 'stop'
+    }
     fillTotpTarget(target, code)
     totpFilled = true
     stopTotpAutoFill()
-    log('两步验证码已填充:', site.name, code)
+    log('两步验证码已自动填充')
     return 'filled'
   } catch (error) {
     log('两步验证码填充失败:', error)
@@ -281,271 +331,6 @@ async function processTotp(): Promise<TotpProcessResult> {
   } finally {
     isTotpProcessing = false
   }
-}
-
-function getHostname(value: string): string {
-  try {
-    const normalized = /^https?:\/\//i.test(value) ? value : `https://${value}`
-    return new URL(normalized).hostname.toLowerCase().replace(/^www\./, '')
-  } catch {
-    return (value || '')
-      .toLowerCase()
-      .replace(/^https?:\/\//, '')
-      .replace(/^www\./, '')
-      .split('/')[0]
-      .trim()
-  }
-}
-
-async function matchTotpSite(sites: TotpSite[]): Promise<TotpSite | null> {
-  const currentHost = location.hostname.toLowerCase().replace(/^www\./, '')
-  const directMatches = sites.filter(
-    (site) => site?.secret && [site.url, site.domain].some((value) => value && domainsMatch(currentHost, value)),
-  )
-  if (directMatches.length === 1) return directMatches[0]
-  if (directMatches.length > 1) return null
-
-  try {
-    const [supporting, customAliases] = await Promise.all([
-      fetchSupportingFromBackground(),
-      loadCustomDomainAliases(),
-    ])
-    const index = buildDomainAliasIndex(supporting, customAliases)
-    const targetSiteIds = findSiteIdsByDomain(index, currentHost)
-    if (targetSiteIds.length !== 1) return null
-
-    const matches = sites.filter((site) => {
-      if (!site?.secret) return false
-      const siteIds = [site.url, site.domain].flatMap((value) =>
-        value ? findSiteIdsByDomain(index, getHostname(value)) : [],
-      )
-      return new Set(siteIds).size === 1 && siteIds[0] === targetSiteIds[0]
-    })
-    return matches.length === 1 ? matches[0] : null
-  } catch {
-    return null
-  }
-}
-
-function isVisibleInput(input: HTMLInputElement): boolean {
-  const style = window.getComputedStyle(input)
-  const rect = input.getBoundingClientRect()
-  return (
-    style.display !== 'none' &&
-    style.visibility !== 'hidden' &&
-    rect.width > 0 &&
-    rect.height > 0 &&
-    !input.disabled &&
-    !input.readOnly
-  )
-}
-
-function getInputText(input: HTMLInputElement): string {
-  const values = [
-    input.name,
-    input.id,
-    String(input.className || ''),
-    input.placeholder,
-    input.getAttribute('aria-label') || '',
-    input.getAttribute('data-name') || '',
-    input.getAttribute('autocomplete') || '',
-  ]
-  if (input.id) {
-    try {
-      const label = document.querySelector(`label[for="${CSS.escape(input.id)}"]`)
-      if (label) values.push(label.textContent || '')
-    } catch {
-      /* 标签选择器失效时跳过关联标签，继续使用输入框自身语义。 */
-    }
-  }
-  const wrapperLabel = input.closest('label')
-  if (wrapperLabel) values.push(wrapperLabel.textContent || '')
-  return values.join(' ').toLowerCase()
-}
-
-export function isTotpSemanticText(text: string): boolean {
-  return /otp|totp|2fa|mfa|authenticator|google authenticator|two[-_\s]?factor|twofactor|two-step|twostep|两步|兩步|二步|双因素|雙因素|动态|動態|令牌|安全码|安全碼|一次性|验证器|驗證器/.test(
-    text.toLowerCase(),
-  )
-}
-
-export function isImageCaptchaSemanticText(text: string): boolean {
-  const normalized = text.toLowerCase()
-  if (isTotpSemanticText(normalized)) return false
-  // 含简繁：验证码/驗證碼、图形/圖形、图片/圖片；两步验证语义优先于通用“验证码”。
-  return /captcha|vcode|verify.?code|check.?code|imagestring|验证码|驗證碼|图形|圖形|图片|圖片/.test(
-    normalized,
-  )
-}
-
-function isCaptchaLikeInput(input: HTMLInputElement): boolean {
-  return isImageCaptchaSemanticText(getInputText(input))
-}
-
-function isTotpText(text: string): boolean {
-  return isTotpSemanticText(text)
-}
-
-function hasTotpPageContext(): boolean {
-  const values = [document.title, document.body?.textContent?.slice(0, 3000) || '']
-  return isTotpText(values.join(' ').toLowerCase())
-}
-
-function isSearchLikeInput(input: HTMLInputElement): boolean {
-  const type = (input.type || 'text').toLowerCase()
-  if (type === 'search') return true
-  const text = getInputText(input)
-  return /search|keyword|keywords|query|\bq\b|搜索|搜素|关键字|关键词|查找|检索|转到文件|go to file|filereresults|file.?results|file.?tree|command.?palette/.test(text)
-}
-
-export const SEARCH_LIKE_KEYWORDS_REGEX = /search|keyword|keywords|query|\bq\b|搜索|搜素|关键字|关键词|查找|检索|转到文件|go to file|filereresults|file.?results|file.?tree|command.?palette/i
-
-function isAccountLikeInput(input: HTMLInputElement): boolean {
-  const type = (input.type || 'text').toLowerCase()
-  if (type === 'password') return true
-  const text = getInputText(input)
-  return /user.?name|account|email|mail|phone|mobile|login|password|passwd|pwd|用户名|账号|账户|邮箱|手机|密码/.test(
-    text,
-  )
-}
-
-function looksLikeSingleCharInput(input: HTMLInputElement): boolean {
-  if (input.maxLength === 1 || input.getAttribute('maxlength') === '1') return true
-  if (input.inputMode === 'numeric' && input.getBoundingClientRect().width <= 96) return true
-  const rect = input.getBoundingClientRect()
-  return rect.width > 0 && rect.width <= 48 && rect.height > 0 && rect.height <= 64
-}
-
-function findSplitTotpInputs(): HTMLInputElement[] | null {
-  const inputs = (Array.from(document.querySelectorAll('input')) as HTMLInputElement[]).filter((input) => {
-    if (!isVisibleInput(input) || isCaptchaLikeInput(input)) return false
-    const type = (input.type || 'text').toLowerCase()
-    if (!['text', 'tel', 'number', 'password'].includes(type)) return false
-    return looksLikeSingleCharInput(input)
-  })
-  if (inputs.length < 6) return null
-  const groups = new Map<number, HTMLInputElement[]>()
-  for (const input of inputs) {
-    const top = Math.round(input.getBoundingClientRect().top / 10) * 10
-    const group = groups.get(top) || []
-    group.push(input)
-    groups.set(top, group)
-  }
-  for (const group of groups.values()) {
-    if (group.length < 6) continue
-    const sorted = group
-      .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)
-      .slice(0, 6)
-    if (sorted.every((i) => i.getBoundingClientRect().width <= 96)) return sorted
-  }
-  return null
-}
-
-function getTotpInputCandidates(): HTMLInputElement[] {
-  return (Array.from(document.querySelectorAll('input')) as HTMLInputElement[]).filter((input) => {
-    if (!isVisibleInput(input)) return false
-    const type = (input.type || 'text').toLowerCase()
-    if (!['text', 'tel', 'number', 'password'].includes(type)) return false
-    if (isCaptchaLikeInput(input) || isAccountLikeInput(input) || isSearchLikeInput(input)) return false
-    return true
-  })
-}
-
-function findInputAfterLastPassword(candidates: HTMLInputElement[]): HTMLInputElement | null {
-  const passwords = (
-    Array.from(document.querySelectorAll('input[type="password"]')) as HTMLInputElement[]
-  ).filter(isVisibleInput)
-  const lastPassword = passwords[passwords.length - 1]
-  if (!lastPassword) return null
-  const passwordRect = lastPassword.getBoundingClientRect()
-  return (
-    candidates
-      .filter((input) => input !== lastPassword)
-      .filter((input) => input.getBoundingClientRect().top >= passwordRect.top)
-      .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0] || null
-  )
-}
-
-function findTotpTarget(): TotpTarget | null {
-  for (const id of TOTP_INPUT_IDS) {
-    const input = document.getElementById(id) as HTMLInputElement | null
-    if (input?.tagName === 'INPUT' && isVisibleInput(input) && !isCaptchaLikeInput(input)) return input
-  }
-  for (const name of TOTP_INPUT_NAMES) {
-    const input = document.querySelector(`input[name="${name}"]`) as HTMLInputElement | null
-    if (input && isVisibleInput(input) && !isCaptchaLikeInput(input)) return input
-  }
-
-  const selectors = [
-    'input[autocomplete="one-time-code"]',
-    'input[name*="totp" i]',
-    'input[id*="totp" i]',
-    'input[name*="otp" i]',
-    'input[id*="otp" i]',
-    'input[name*="2fa" i]',
-    'input[id*="2fa" i]',
-    'input[name*="mfa" i]',
-    'input[id*="mfa" i]',
-    'input[name*="auth" i]',
-    'input[id*="auth" i]',
-    'input[placeholder*="两步"]',
-    'input[placeholder*="动态"]',
-    'input[placeholder*="令牌"]',
-    'input[placeholder*="安全码"]',
-    'input[placeholder*="二步"]',
-    'input[placeholder*="双因素"]',
-    'input[placeholder*="Authenticator" i]',
-    'input[placeholder*="Google Authenticator" i]',
-    'input[placeholder*="2FA" i]',
-    'input[placeholder*="OTP" i]',
-  ]
-  for (const selector of selectors) {
-    try {
-      const input = document.querySelector(selector) as HTMLInputElement | null
-      if (input && isVisibleInput(input) && !isCaptchaLikeInput(input)) return input
-    } catch {
-      /* 单个候选选择器失效时继续检查其余 TOTP 选择器。 */
-    }
-  }
-
-  const splitInputs = findSplitTotpInputs()
-  if (splitInputs) return splitInputs
-
-  const candidates = getTotpInputCandidates()
-  const passwordCount = document.querySelectorAll('input[type="password"]').length
-  const hasCtx = hasTotpPageContext()
-  if (!loggedCandidates) {
-    loggedCandidates = true
-    log(
-      '两步验证输入框候选:',
-      candidates.map((input) => ({
-        type: input.type,
-        name: input.name,
-        id: input.id,
-        placeholder: input.placeholder,
-        maxLength: input.maxLength,
-        text: getInputText(input).slice(0, 120),
-      })),
-    )
-  }
-
-  for (const input of candidates) {
-    const text = getInputText(input)
-    if (isTotpText(text)) return input
-    if (hasCtx && (input.maxLength === 6 || input.maxLength === 8)) return input
-  }
-  if (hasCtx && candidates.length === 1) {
-    log('使用唯一可见文本输入框作为两步验证输入框兜底')
-    return candidates[0]
-  }
-  if (passwordCount > 0) {
-    const afterPassword = findInputAfterLastPassword(candidates)
-    if (afterPassword) {
-      log('使用密码框后的文本输入框作为两步验证输入框兜底')
-      return afterPassword
-    }
-  }
-  return null
 }
 
 function setInputValue(input: HTMLInputElement, value: string): void {
@@ -575,23 +360,64 @@ function setupTotpFocusListener(): void {
   document.addEventListener(
     'focus',
     (event) => {
-      if (totpFilled || totpStopped || isTotpProcessing) return
+      if (totpFilled || isTotpProcessing) return
       // 未匹配到站点则不再响应 focus
-      if (cachedMatchedSite === null) return
+      if (cachedMatchedSiteName === null) return
       const input = event.target as HTMLInputElement | null
       if (!input || input.tagName !== 'INPUT') return
-      if (!isVisibleInput(input) || isCaptchaLikeInput(input) || isAccountLikeInput(input)) return
-      if (isSearchLikeInput(input)) return
-      const text = getInputText(input)
-      if (!isTotpText(text) && (!hasTotpPageContext() || (input.maxLength !== 6 && input.maxLength !== 8))) {
-        return
+      if (!isTotpTargetInput(input)) return
+      if (totpStopped) {
+        totpStopped = false
+        totpInputWaitCount = 0
       }
       if (input.value && input.value.trim()) {
-        // 已有值时不强制停监听，交由 process 判断是否有效 TOTP
         scheduleTotpAttempt('focus')
         return
       }
       setTimeout(() => scheduleTotpAttempt('focus'), 80)
+    },
+    true,
+  )
+}
+
+/** 分步登录（提交账号密码后同路由动态挂载 OTP 视图）唤醒监听 */
+function setupTotpStepWakeupListener(): void {
+  if (totpWakeupListenerBound) return
+  totpWakeupListenerBound = true
+  const wakeUp = () => {
+    if (totpFilled || !cachedMatchedSite) return
+    totpStopped = false
+    totpInputWaitCount = 0
+    setupTotpDomObserver()
+    startTotpInputPolling()
+    setTimeout(() => scheduleTotpAttempt('dom'), 350)
+  }
+  document.addEventListener('submit', wakeUp, true)
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key !== 'Enter') return
+      const target = e.target as HTMLInputElement | null
+      if (!target || target.tagName !== 'INPUT') return
+      if (isSearchLikeInput(target)) return
+      wakeUp()
+    },
+    true,
+  )
+  document.addEventListener(
+    'click',
+    (e) => {
+      const el = (e.target as HTMLElement | null)?.closest(
+        'button[type="submit"], input[type="submit"], button',
+      ) as HTMLElement | null
+      if (!el) return
+      const text = (el.textContent || (el as HTMLInputElement).value || '').trim()
+      if (
+        el.matches('button[type="submit"], input[type="submit"]') ||
+        /登\s*录|登\s*陆|下一步|继\s*续|login|sign\s*in|continue|next/i.test(text)
+      ) {
+        wakeUp()
+      }
     },
     true,
   )
@@ -633,89 +459,8 @@ function setupTotpDomObserver(): void {
 
 // 图片验证码检测、识别与结果交互
 
-// 图片侧关键词（避免单独 code/verify，易误伤 2FA DOM；中文含简繁）
-const CAPTCHA_KEYWORDS = [
-  'captcha', 'vcode', 'vfcode', 'authcode', '验证码', '驗證碼', 'checkcode', 'yzm',
-  'capimg', 'signcaptcha', 'imgcode', 'seccode', 'validcode', 'yanzhengma',
-  'validatecode', 'piccode', 'imgverify', 'codeimg', 'randcode', 'kaptcha', 'regimage',
-  'verifycode', 'captchaimg', 'vcodeimg', 'securitycode', 'security code',
-  'imagestring', '图形码', '圖形碼', '图片码', '圖片碼', '校验码', '校驗碼',
-  '验证图片', '驗證圖片', '验证圖', '驗證圖',
-]
-// 输入框关键词（更严；禁止单独 code/verify 命中 2FA；中文含简繁）
-const CAPTCHA_INPUT_KEYWORDS = [
-  'captcha', 'vcode', 'vfcode', 'authcode', '验证码', '驗證碼', 'checkcode', 'yzm',
-  'validatecode', 'validcode', 'seccode', 'imgcode', 'randcode', 'kaptcha',
-  'verifycode', 'captchainput', 'vcodeinput', 'imagestring', 'txt_code',
-  'security_code', '图形码', '圖形碼', '图片码', '圖片碼', '校验码', '校驗碼',
-  'captcha_code', 'img_code', '验证图片', '驗證圖片',
-]
-const INPUT_EXCLUDE_KEYWORDS = [
-  '手机', '手機', '短信', 'sms', 'phone', 'mobile', '手机验证码', '手机驗證碼',
-  '手機验证码', '手機驗證碼', '短信验证码', '短信驗證碼', '手机号', '手機號',
-  'email', 'mail', '邮箱', '郵箱', '邮箱验证码', '邮箱驗證碼', '郵件验证码', '郵件驗證碼',
-  '邮件验证码', '邮件驗證碼', 'username', 'user',
-  'account', '账号', '帳號', '用户名', '用戶名', 'otp', 'totp', 'one time', '动态码', '動態碼', '令牌',
-  '2fa', 'twofa', 'two_factor', 'two factor', 'two-step', 'twostep', 'mfa',
-  'authenticator', 'google authenticator', '一次性', '两步', '兩步', '二步', '双因素', '雙因素',
-  '安全码', '安全碼', '验证器', '驗證器', '搜索', '搜尋', '查询', '查詢', '关键字', '關鍵字',
-  'keyword', 'search', 'query',
-  'otpcode', 'otp_code', 'twofactor', 'twostep', 'google_auth', 'ga_code',
-  '转到文件', 'go to file', 'FileResultsList', 'prc-components-FileResultsList',
-  'FileTree-navigation', 'command_palette', 'command palette', 'command-palette',
-]
-const EXCLUDED_INPUT_TYPES = [
-  'password', 'email', 'tel', 'phone', 'mobile', 'hidden', 'submit', 'button',
-  'reset', 'file', 'image', 'checkbox', 'radio', 'search', 'url', 'color',
-  'range', 'date', 'time', 'datetime-local', 'month', 'week',
-]
-const EXCLUDED_INPUT_NAMES = [
-  'username', 'user', 'account', 'email', 'mail', 'phone', 'mobile', 'tel',
-  'password', 'pwd', 'pass', 'name', 'realname', 'nickname', 'search',
-  'query', 'q', 'keyword', 'address', 'city',
-]
-const EXCLUDE_IMAGE_PATTERNS = [
-  'avatar', 'logo', 'icon', 'banner', 'sponsor', 'background',
-  'profile', 'user', 'photo', 'emoji', 'emoticon', 'sticker', 'gif',
-  'loading', 'spinner', 'placeholder', 'sprite', 'badge', 'smiley', 'favicon',
-  'slider', 'slide', 'drag', 'puzzle', 'jigsaw',
-]
-// 站点卡 / MP 站点管理 UI 等非验证码容器（祖先 id/class 命中则排除）
-const EXCLUDE_IMAGE_ANCESTOR_PATTERNS = [
-  'item-card',
-  'item_card',
-  'itemcard',
-  'site-card',
-  'site_card',
-  'site-icon',
-  'site_icon',
-  'siteicon',
-  'mp_site_',
-  'mp-site-',
-  'sm-icon',
-  'sm_icon',
-  'sitecard',
-  'site-manage',
-  'sitemanage',
-  'site-list',
-  'sitelist',
-  'v-card',
-]
-const MIN_CAPTCHA_WIDTH = 50
-const MIN_CAPTCHA_HEIGHT = 20
-const MAX_CAPTCHA_WIDTH = 400
-const MAX_CAPTCHA_HEIGHT = 150
-// 最低置信度门槛（仅「关联输入 + 尺寸」约 35，需关键词/明确 captcha 输入等信号）
-const MIN_CAPTCHA_CONFIDENCE = 50
 // 同一候选连续识别失败上限，防止 observer 死循环刷日志/Toast
 const MAX_CAPTCHA_FAILS_PER_KEY = 2
-
-interface DetectedCaptcha {
-  image: HTMLImageElement
-  input: HTMLInputElement
-  confidence: number
-  imageSrc: string
-}
 
 let captchaFilled = false
 let captchaProcessing = false
@@ -804,7 +549,16 @@ function setupCaptchaImageLoadListener(): void {
       if (captchaStopped || captchaFilled || captchaProcessing) return
       const image = event.target
       if (!(image instanceof HTMLImageElement)) return
-      if (!elementMatchesCaptchaKeywords(image) && !srcContainsCaptchaKeywords(image)) return
+      const parentMatches = Boolean(
+        image.parentElement && elementMatchesCaptchaKeywords(image.parentElement),
+      )
+      if (
+        !elementMatchesCaptchaKeywords(image) &&
+        !srcContainsCaptchaKeywords(image) &&
+        !parentMatches
+      ) {
+        return
+      }
       setTimeout(() => void processCaptcha(), 0)
     },
     true,
@@ -852,407 +606,6 @@ function setupCaptchaObserver(): void {
   })
 }
 
-function includesAny(text: string, keywords: string[]): boolean {
-  const lower = text.toLowerCase()
-  return keywords.some((k) => lower.includes(k.toLowerCase()))
-}
-
-function isVisibleElement(element: Element): boolean {
-  const style = window.getComputedStyle(element)
-  const rect = element.getBoundingClientRect()
-  return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0' && rect.width > 0 && rect.height > 0
-}
-
-function isCaptchaSize(width: number, height: number): boolean {
-  return width >= MIN_CAPTCHA_WIDTH && width <= MAX_CAPTCHA_WIDTH && height >= MIN_CAPTCHA_HEIGHT && height <= MAX_CAPTCHA_HEIGHT
-}
-
-function getEffectiveImageSize(image: HTMLImageElement): { width: number; height: number } {
-  const rect = image.getBoundingClientRect()
-  const width = rect.width || image.naturalWidth || parseInt(image.getAttribute('width') || '0') || 0
-  const height = rect.height || image.naturalHeight || parseInt(image.getAttribute('height') || '0') || 0
-  return { width, height }
-}
-
-function getImageSrcForCheck(image: HTMLImageElement): string {
-  const src = (image.currentSrc || image.src || image.getAttribute('data-src') || '').trim()
-  if (!src || src.startsWith('data:image/') || src.startsWith('blob:')) return ''
-  try {
-    const url = new URL(src, window.location.href)
-    return `${url.origin}${url.pathname}`.toLowerCase()
-  } catch {
-    return src.slice(0, 200).toLowerCase()
-  }
-}
-
-function elementIdentityBag(el: Element): string {
-  const he = el as HTMLElement
-  const cls =
-    typeof he.className === 'string'
-      ? he.className
-      : ((he.className as { baseVal?: string } | undefined)?.baseVal ??
-        he.getAttribute?.('class') ??
-        '')
-  return `${he.id || ''} ${cls} ${he.getAttribute?.('data-id') || ''} ${he.tagName || ''}`.toLowerCase()
-}
-
-function hasShortImageExcludeToken(element: Element): boolean {
-  const id = ((element as HTMLElement).id || '').trim().toLowerCase()
-  const classNames = (
-    typeof (element as HTMLElement).className === 'string'
-      ? (element as HTMLElement).className
-      : element.getAttribute('class') || ''
-  )
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean)
-  return ['ad', 'ads', 'bg'].includes(id) || classNames.some((name) => ['ad', 'ads', 'bg'].includes(name))
-}
-
-function isExcludedImage(image: HTMLImageElement): boolean {
-  const combined = [
-    getImageSrcForCheck(image),
-    image.alt,
-    image.title,
-    elementIdentityBag(image),
-  ]
-    .join(' ')
-    .toLowerCase()
-  if (includesAny(combined, EXCLUDE_IMAGE_PATTERNS) || hasShortImageExcludeToken(image)) return true
-  // 自身 id 也可能是 item-card-name-mp_site_xxx
-  if (includesAny(combined, EXCLUDE_IMAGE_ANCESTOR_PATTERNS)) return true
-  // 祖先容器：站点卡 / MP 站点列表等
-  let parent: HTMLElement | null = image.parentElement
-  let depth = 0
-  while (parent && depth < 14) {
-    const bag = elementIdentityBag(parent)
-    if (includesAny(bag, EXCLUDE_IMAGE_ANCESTOR_PATTERNS)) return true
-    if (includesAny(bag, EXCLUDE_IMAGE_PATTERNS) || hasShortImageExcludeToken(parent)) return true
-    if (/item[-_]?card|mp_site_|mp-site-|site[-_]?card|site[-_]?icon/i.test(bag)) return true
-    parent = parent.parentElement
-    depth++
-  }
-  return false
-}
-
-// 超大方形图（站点图标 256/512 等）不像图形验证码
-function isUnlikelyCaptchaGeometry(image: HTMLImageElement): boolean {
-  const nw = image.naturalWidth || 0
-  const nh = image.naturalHeight || 0
-  if (nw >= 200 && nh >= 200) {
-    const ratio = nw / nh
-    if (ratio > 0.75 && ratio < 1.35) return true
-  }
-  const { width, height } = getEffectiveImageSize(image)
-  if (width >= 180 && height >= 180) {
-    const ratio = width / height
-    if (ratio > 0.8 && ratio < 1.25) return true
-  }
-  return false
-}
-
-function elementMatchesCaptchaKeywords(element: Element): boolean {
-  const text = [
-    (element as HTMLElement).id || '',
-    (element as HTMLElement).className?.toString?.() || '',
-    element.getAttribute('aria-label') || '',
-    element.getAttribute('data-name') || '',
-    element.getAttribute('data-type') || '',
-    element.getAttribute('alt') || '',
-    element.getAttribute('title') || '',
-  ].join(' ')
-  return includesAny(text, CAPTCHA_KEYWORDS)
-}
-
-function srcContainsCaptchaKeywords(image: HTMLImageElement): boolean {
-  // data:/blob: base64 会随机命中 seccode 等子串，禁止参与关键词打分
-  const parts = [image.currentSrc || '', image.src || '', image.getAttribute('data-src') || '']
-    .map((s) => s.trim())
-    .filter((s) => s && !s.startsWith('data:') && !s.startsWith('blob:'))
-  if (!parts.length) return false
-  return includesAny(parts.join(' '), CAPTCHA_KEYWORDS)
-}
-
-function parentContainsCaptchaKeywords(element: Element): boolean {
-  let parent = element.parentElement
-  let depth = 0
-  while (parent && depth < 3) {
-    if (elementMatchesCaptchaKeywords(parent)) return true
-    const text = parent.textContent?.trim() || ''
-    if (text.length <= 240 && includesAny(text, CAPTCHA_KEYWORDS)) return true
-    parent = parent.parentElement
-    depth++
-  }
-  return false
-}
-
-function getInputLabelText(input: HTMLInputElement): string {
-  try {
-    if (input.id) {
-      const label = document.querySelector(`label[for="${CSS.escape(input.id)}"]`)
-      if (label) return label.textContent || ''
-    }
-    const wrapperLabel = input.closest('label')
-    if (wrapperLabel) return wrapperLabel.textContent || ''
-  } catch {
-    /* 选择器转义或宿主 DOM 查询失败时按无标签处理，继续使用其他输入特征评分。 */
-  }
-  return ''
-}
-
-function getInputSearchText(input: HTMLInputElement): string {
-  return [
-    input.name,
-    input.id,
-    input.className,
-    input.placeholder,
-    input.getAttribute('aria-label') || '',
-    input.getAttribute('data-label') || '',
-    input.getAttribute('data-name') || '',
-    getInputLabelText(input),
-  ]
-    .join(' ')
-    .toLowerCase()
-}
-
-// 图片验证码输入框：需更具体 captcha 语义，且绝不能是 2FA
-function isCaptchaInputByName(input: HTMLInputElement): boolean {
-  if (isTotpTargetInput(input)) return false
-  const text = getInputSearchText(input)
-  // 优先复用 TOTP 侧 isCaptchaLikeInput（更严）
-  if (isCaptchaLikeInput(input)) return true
-  return CAPTCHA_INPUT_KEYWORDS.some((k) => text.includes(k.toLowerCase()))
-}
-
-// 是否像两步验证输入框（复用 TOTP 规则并加强）；永不作为图片验证码目标
-function isTotpTargetInput(input: HTMLInputElement): boolean {
-  const name = (input.name || '').toLowerCase()
-  const id = (input.id || '').toLowerCase()
-  const text = getInputSearchText(input)
-
-  // 明确 TOTP 语义：文案含「验证码」也优先判为 2FA
-  if (isTotpText(text)) return true
-  if (TOTP_INPUT_IDS.some((v) => v.toLowerCase() === id)) return true
-  if (TOTP_INPUT_NAMES.some((v) => v.toLowerCase() === name)) return true
-
-  // 6/8 位短数字框 + 页面/近邻有 2FA 语境
-  const maxLen = input.maxLength
-  const shortNumeric =
-    (maxLen === 6 || maxLen === 8) &&
-    /number|numeric|tel|text/i.test(`${input.type} ${input.inputMode || ''}`)
-  if (shortNumeric && !isCaptchaLikeInput(input)) {
-    if (hasTotpPageContext()) return true
-    // 邻近 label/placeholder 的「动态/令牌/两步」已由 isTotpText 覆盖
-  }
-
-  // 分格 2FA 单字符框
-  if (looksLikeSingleCharInput(input) && !isCaptchaLikeInput(input)) {
-    if (hasTotpPageContext() || isTotpText(text)) return true
-  }
-
-  return false
-}
-
-function isExcludedCaptchaInput(input: HTMLInputElement): boolean {
-  if (isTotpTargetInput(input)) return true
-  const text = getInputSearchText(input)
-  return (
-    includesAny(text, INPUT_EXCLUDE_KEYWORDS) ||
-    includesAny(text, ['username', 'account', 'search', 'query', 'keyword']) ||
-    isAccountLikeInput(input) ||
-    isSearchLikeInput(input)
-  )
-}
-
-function isValidCaptchaInput(input: HTMLInputElement): boolean {
-  const type = (input.type || 'text').toLowerCase()
-  if (EXCLUDED_INPUT_TYPES.includes(type)) return false
-  if (isTotpTargetInput(input)) return false
-  const name = (input.name || '').toLowerCase()
-  const id = (input.id || '').toLowerCase()
-  if (EXCLUDED_INPUT_NAMES.some((ex) => name === ex || id === ex)) return false
-  if (!isVisibleElement(input)) return false
-  const rect = input.getBoundingClientRect()
-  if (rect.width > 420) return false
-  return true
-}
-
-function getElementDistanceByRect(a: DOMRect, b: DOMRect): number {
-  const ax = a.left + a.width / 2
-  const ay = a.top + a.height / 2
-  const bx = b.left + b.width / 2
-  const by = b.top + b.height / 2
-  return Math.hypot(ax - bx, ay - by)
-}
-
-// 分数越小越优；2FA 直接淘汰
-function scoreInputCandidate(input: HTMLInputElement, captchaRect: DOMRect): number {
-  if (isTotpTargetInput(input) || isExcludedCaptchaInput(input)) return Number.POSITIVE_INFINITY
-  const inputRect = input.getBoundingClientRect()
-  const distance = getElementDistanceByRect(captchaRect, inputRect)
-  const text = getInputSearchText(input)
-  let bonus = 0
-  if (isCaptchaInputByName(input)) bonus += 160
-  // 简繁：验证码/驗證碼 等同加权
-  if ((text.includes('验证码') || text.includes('驗證碼')) && !isTotpText(text)) bonus += 140
-  if (
-    text.includes('图形') || text.includes('圖形')
-    || text.includes('图片码') || text.includes('圖片碼')
-    || text.includes('校验码') || text.includes('校驗碼')
-    || text.includes('验证图片') || text.includes('驗證圖片')
-  ) bonus += 100
-  if (text.includes('vcode') || text.includes('vfcode') || text.includes('captcha')) bonus += 100
-  if (text.includes('authcode') || text.includes('checkcode') || text.includes('yzm')) bonus += 80
-  return distance - bonus
-}
-
-function findClosestInputInContainer(
-  container: Element,
-  captchaRect: DOMRect,
-  maxDistance = Infinity,
-): HTMLInputElement | null {
-  const inputs = Array.from(container.querySelectorAll('input')) as HTMLInputElement[]
-  let best: HTMLInputElement | null = null
-  let bestScore = Infinity
-  let bestDistance = Infinity
-  for (const input of inputs) {
-    if (!isValidCaptchaInput(input)) continue
-    if (isExcludedCaptchaInput(input)) continue
-    const inputRect = input.getBoundingClientRect()
-    const distance = getElementDistanceByRect(captchaRect, inputRect)
-    if (distance > maxDistance) continue
-    const score = scoreInputCandidate(input, captchaRect)
-    if (!Number.isFinite(score)) continue
-    if (score < bestScore || (Math.abs(score - bestScore) < 15 && distance < bestDistance)) {
-      bestScore = score
-      bestDistance = distance
-      best = input
-    }
-  }
-  return best
-}
-
-function findFrameworkRelatedInput(element: Element): HTMLInputElement | null {
-  const containers = [
-    element.closest('.el-input, .el-input-group, .el-form-item'),
-    element.closest('.ant-input-group, .ant-form-item, .ant-input-affix-wrapper'),
-    element.closest('.ivu-input-group, .ivu-form-item'),
-    element.closest('.van-field, .van-cell'),
-  ].filter(Boolean) as Element[]
-  for (const container of containers) {
-    const inputs = Array.from(container.querySelectorAll('input')) as HTMLInputElement[]
-    for (const input of inputs) {
-      if (!isValidCaptchaInput(input) || isExcludedCaptchaInput(input)) continue
-      if (isCaptchaInputByName(input) || !isTotpTargetInput(input)) return input
-    }
-  }
-  return null
-}
-
-function findRelatedCaptchaInput(element: Element): HTMLInputElement | null {
-  const captchaRect = element.getBoundingClientRect()
-
-  // 1) 优先：明确 captcha 语义
-  {
-    let bestNamed: HTMLInputElement | null = null
-    let bestNamedScore = Infinity
-    for (const input of Array.from(document.querySelectorAll('input')) as HTMLInputElement[]) {
-      if (!isValidCaptchaInput(input) || isExcludedCaptchaInput(input)) continue
-      if (!isCaptchaInputByName(input)) continue
-      const score = scoreInputCandidate(input, captchaRect)
-      if (score < bestNamedScore) {
-        bestNamedScore = score
-        bestNamed = input
-      }
-    }
-    if (bestNamed && bestNamedScore < 360) return bestNamed
-  }
-
-  // 2) 框架 / 父子容器
-  const frameworkInput = findFrameworkRelatedInput(element)
-  if (frameworkInput && !isTotpTargetInput(frameworkInput)) return frameworkInput
-
-  const parent = element.parentElement
-  if (parent) {
-    const input = findClosestInputInContainer(parent, captchaRect)
-    if (input && !isTotpTargetInput(input)) return input
-  }
-
-  let ancestor = parent?.parentElement
-  let depth = 0
-  while (ancestor && depth < 4) {
-    const input = findClosestInputInContainer(ancestor, captchaRect, 180)
-    if (input && !isTotpTargetInput(input)) return input
-    ancestor = ancestor.parentElement
-    depth++
-  }
-
-  // 3) 邻近兜底
-  let best: HTMLInputElement | null = null
-  let bestScore = Infinity
-  for (const input of Array.from(document.querySelectorAll('input')) as HTMLInputElement[]) {
-    if (!isValidCaptchaInput(input)) continue
-    if (isExcludedCaptchaInput(input) || isTotpTargetInput(input)) continue
-    const inputRect = input.getBoundingClientRect()
-    const roughlyNear =
-      (inputRect.left > captchaRect.right &&
-        inputRect.left - captchaRect.right < 220 &&
-        Math.abs(inputRect.top - captchaRect.top) < 90) ||
-      (inputRect.top > captchaRect.bottom &&
-        inputRect.top - captchaRect.bottom < 160 &&
-        Math.abs(inputRect.left - captchaRect.left) < 160) ||
-      getElementDistanceByRect(captchaRect, inputRect) < 200
-    if (!roughlyNear) continue
-    if (!isCaptchaInputByName(input) && getElementDistanceByRect(captchaRect, inputRect) > 120) {
-      continue
-    }
-    const score = scoreInputCandidate(input, captchaRect)
-    if (score < bestScore) {
-      bestScore = score
-      best = input
-    }
-  }
-  return best && !isTotpTargetInput(best) ? best : null
-}
-
-function calculateCaptchaConfidence(image: HTMLImageElement): number {
-  let score = 0
-  if (elementMatchesCaptchaKeywords(image)) score += 30
-  if (srcContainsCaptchaKeywords(image)) score += 20
-  if (parentContainsCaptchaKeywords(image)) score += 15
-  const related = findRelatedCaptchaInput(image)
-  if (related) score += 25
-  if (related && isCaptchaInputByName(related)) score += 20
-  const { width, height } = getEffectiveImageSize(image)
-  if (isCaptchaSize(width, height)) score += 10
-  return Math.min(score, 100)
-}
-
-// 根据尺寸、属性和上下文判断图片是否可能为验证码。
-function isLikelyCaptchaImage(image: HTMLImageElement): boolean {
-  const { width, height } = getEffectiveImageSize(image)
-  if (!isCaptchaSize(width, height)) return false
-  if (!isVisibleElement(image)) return false
-  if (isExcludedImage(image)) return false
-  if (isUnlikelyCaptchaGeometry(image)) return false
-  if (elementMatchesCaptchaKeywords(image)) return true
-  if (srcContainsCaptchaKeywords(image)) return true
-  if (parentContainsCaptchaKeywords(image)) return true
-  const input = findRelatedCaptchaInput(image)
-  if (input && isCaptchaInputByName(input)) return true
-  return false
-}
-
-function getCaptchaImageSrc(image: HTMLImageElement): string {
-  return (
-    image.currentSrc ||
-    image.src ||
-    image.getAttribute('data-src') ||
-    image.style.backgroundImage?.match(/url\(["']?([^"')]+)["']?\)/)?.[1] ||
-    ''
-  )
-}
-
 function getElementSelector(element: Element): string {
   if (element.id) return `#${CSS.escape(element.id)}`
   const name = element.getAttribute('name')
@@ -1264,33 +617,14 @@ function getElementSelector(element: Element): string {
   return `${getElementSelector(parent)} > ${element.tagName.toLowerCase()}:nth-of-type(${index})`
 }
 
-function detectCaptchaElements(): DetectedCaptcha | null {
-  const candidates = (Array.from(document.querySelectorAll('img')) as HTMLImageElement[])
-    .filter(isLikelyCaptchaImage)
-    .map((image) => ({
-      image,
-      input: findRelatedCaptchaInput(image),
-      confidence: calculateCaptchaConfidence(image),
-      imageSrc: getCaptchaImageSrc(image),
-    }))
-    .filter((item): item is DetectedCaptcha => {
-      if (!item.input || !item.imageSrc) return false
-      if (isTotpTargetInput(item.input) || isExcludedCaptchaInput(item.input)) return false
-      if (isExcludedImage(item.image) || isUnlikelyCaptchaGeometry(item.image)) return false
-      if (item.confidence < MIN_CAPTCHA_CONFIDENCE) return false
-      const semantic =
-        elementMatchesCaptchaKeywords(item.image) ||
-        srcContainsCaptchaKeywords(item.image) ||
-        parentContainsCaptchaKeywords(item.image) ||
-        isCaptchaInputByName(item.input)
-      if (!semantic) return false
-      const key = captchaCandidateKey(item.image, item.imageSrc, item.input)
-      if ((captchaFailCounts.get(key) || 0) >= MAX_CAPTCHA_FAILS_PER_KEY) return false
-      return true
-    })
-    .sort((a, b) => b.confidence - a.confidence)
-
-  const best = candidates[0] || null
+function detectCaptchaElements(): DetectedCaptchaCandidate | null {
+  const best = detectCaptchaCandidate({
+    requireEmptyInput: true,
+    isBlockedCandidate: (image, imageSrc, input) => {
+      const key = captchaCandidateKey(image, imageSrc, input)
+      return (captchaFailCounts.get(key) || 0) >= MAX_CAPTCHA_FAILS_PER_KEY
+    },
+  })
   if (best) {
     log('找到验证码候选', {
       image: getElementSelector(best.image),
@@ -1331,9 +665,8 @@ function getBrandLogoUrl(): string {
 
 async function isCaptchaDarkMode(): Promise<boolean> {
   try {
-    const mode = (await getPublicStore()).ui?.theme
-    if (mode === 'dark') return true
-    if (mode === 'light') return false
+    if (cachedTheme === 'dark') return true
+    if (cachedTheme === 'light') return false
     return window.matchMedia('(prefers-color-scheme: dark)').matches
   } catch {
     return false
@@ -1772,9 +1105,13 @@ async function openCaptchaCorrectDialog(opts: {
       }
       try {
         saveBtn.disabled = true
-        const status = await upsertCorrection(wrong, right)
+        const res = await sendMessage<{ status?: 'added' | 'updated' | 'removed' }>(
+          MSG.CAPTCHA_UPSERT_CORRECTION,
+          { wrong, right },
+        )
+        const status = res?.status || 'updated'
         if (status !== 'removed' && opts.input.isConnected) {
-          fillCaptchaInput(opts.input, right)
+          fillCaptchaInput(opts.input, right, true)
         }
         dismiss()
         const msg =
@@ -1806,15 +1143,23 @@ function getExpectedCaptchaLength(input: HTMLInputElement): number | undefined {
   const maxLength = input.maxLength
   if (Number.isInteger(maxLength) && maxLength >= 3 && maxLength <= 8) return maxLength
 
-  const text = `${getInputSearchText(input)} ${input.outerHTML}`
+  const text = `${getInputOwnText(input)} ${input.outerHTML}`
   const match = text.match(/(?:验证码|驗證碼|captcha|verify|verification|code)[^0-9]{0,16}([3-8])\s*(?:位|碼|码|digits?|chars?|characters?)/i)
   return match ? Number(match[1]) : undefined
 }
 
-function fillCaptchaInput(input: HTMLInputElement, captchaCode: string): boolean {
+function fillCaptchaInput(
+  input: HTMLInputElement,
+  captchaCode: string,
+  allowOverwrite = false,
+): boolean {
   try {
     if (isTotpTargetInput(input) || isExcludedCaptchaInput(input)) {
       log('拒绝填充两步验证/排除输入框', getElementSelector(input))
+      return false
+    }
+    if (!allowOverwrite && input.value.trim() !== '') {
+      log('验证码候选输入框已有内容，跳过自动覆盖', getElementSelector(input))
       return false
     }
     setInputValue(input, captchaCode)
@@ -1839,7 +1184,7 @@ function resetCaptchaFilledIfTargetGone(): void {
     return
   }
   const currentImage = (Array.from(document.querySelectorAll('img')) as HTMLImageElement[]).find(
-    isLikelyCaptchaImage,
+    (img) => isLikelyCaptchaImage(img, { requireEmptyInput: false }),
   )
   const currentImageSrc = currentImage ? getCaptchaImageSrc(currentImage) : ''
   if (
@@ -1873,8 +1218,24 @@ async function processCaptcha(): Promise<boolean> {
     }
 
     const { image, input, imageSrc, confidence } = detected
+    if (!isCaptchaImageReady(image)) {
+      // 图片网络流尚未加载完成时等待原生 load 事件，不提前调用 decode 或计入识别失败
+      if (image.complete === false) {
+        image.addEventListener(
+          'load',
+          () => {
+            if (!captchaStopped && !captchaFilled && !captchaProcessing) {
+              setTimeout(() => void processCaptcha(), 0)
+            }
+          },
+          { once: true },
+        )
+      }
+      captchaProcessing = false
+      return false
+    }
     failKey = captchaCandidateKey(image, imageSrc, input)
-    if (isExcludedImage(image) || isUnlikelyCaptchaGeometry(image)) {
+    if (isExcludedCaptchaImage(image) || isUnlikelyCaptchaGeometry(image)) {
       captchaProcessing = false
       return false
     }
@@ -1903,7 +1264,11 @@ async function processCaptcha(): Promise<boolean> {
     }
 
     const expectedLength = getExpectedCaptchaLength(input)
-    const result = await recognizeCaptcha(base64Img, { expectedLength })
+    const result = await sendMessage<{
+      text?: string
+      raw?: string
+      source?: 'offline' | 'server' | 'ai'
+    }>(MSG.CAPTCHA_RECOGNIZE, { image: base64Img, expectedLength })
     const code = (result.text || '').trim()
     const raw = (result.raw || result.text || '').trim()
     if (!code) {
@@ -1957,6 +1322,9 @@ async function processCaptcha(): Promise<boolean> {
     return false
   } catch (error) {
     captchaProcessing = false
+    if (error instanceof CaptchaImagePendingError) {
+      return false
+    }
     if (isExtensionContextError(error) || !isExtensionContextValid()) {
       if (failKey) {
         captchaFailCounts.set(failKey, (captchaFailCounts.get(failKey) || 0) + 1)

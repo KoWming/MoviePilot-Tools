@@ -23,8 +23,20 @@ export interface BackupJobState {
 }
 
 const JOB_KEY = 'session:mpt2.backup-job' as const
+const SW_KEEPALIVE_INTERVAL_MS = 20_000
 let activeJob: Promise<BackupJobState> | null = null
 let stateWriteQueue: Promise<void> = Promise.resolve()
+
+function startServiceWorkerKeepAlive(): () => void {
+  const timer = setInterval(() => {
+    try {
+      void chrome.runtime?.getPlatformInfo?.()
+    } catch {
+      /* 非扩展环境或上下文退出时忽略 */
+    }
+  }, SW_KEEPALIVE_INTERVAL_MS)
+  return () => clearInterval(timer)
+}
 
 function initialProgress(target: BackupJobTarget): BackupProgress {
   return {
@@ -90,6 +102,7 @@ export async function startBackupJob(
   }
   await saveState(state)
 
+  const stopKeepAlive = startServiceWorkerKeepAlive()
   activeJob = (async () => {
     try {
       const run = target === 'mp' ? backupToMp : backupNow
@@ -119,6 +132,7 @@ export async function startBackupJob(
     await notifyResult(state).catch(() => undefined)
     return { ...state }
   })().finally(() => {
+    stopKeepAlive()
     activeJob = null
   })
 

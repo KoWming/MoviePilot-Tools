@@ -1,3 +1,4 @@
+import { withCrossContextLock } from './cross-context-lock'
 import { getOrCreateDeviceStore, parseDeviceRootKey } from './device-root'
 import { decryptLocalVault, encryptLocalVault } from './local-vault'
 import type { PrivateStoreV1 } from './storage-contracts'
@@ -58,7 +59,10 @@ export class PrivateVault {
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.writeQueue.then(task, task)
+    const run = this.writeQueue.then(
+      () => withCrossContextLock('mpt2-vault:private', task),
+      () => withCrossContextLock('mpt2-vault:private', task),
+    )
     this.writeQueue = run.then(
       () => undefined,
       () => undefined,
