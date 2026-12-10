@@ -15,6 +15,31 @@ import { loadCustomDomainAliases } from './site-domain-alias'
 import { ALARM, reconfigureAlarm } from '../core/alarms'
 import { hasConfiguredCookieNameMatch, hasValidBrowserSession } from '../utils/cookie'
 
+export interface CookieUaSkipDetail {
+  /** 站点被手动禁用 */
+  disabled: number
+  /** 站点关闭了自动更新 */
+  updateDisabled: number
+  /** API 站点，没有浏览器 Cookie */
+  api: number
+  /** 没有读到登录态 */
+  noCookie: number
+  /** Cookie/UA 与服务端一致 */
+  noDiff: number
+}
+
+export interface CookieUaFailure {
+  name: string
+  message: string
+}
+
+export interface CookieUaSyncResult {
+  updated: number
+  skipped: number
+  skippedDetail: CookieUaSkipDetail
+  failed: CookieUaFailure[]
+}
+
 export interface CookieUaConfig {
   /** 每日首次打开/扩展启动时自动更新（推荐） */
   dailyFirstEnabled: boolean
@@ -88,10 +113,12 @@ export async function markDailyCookieUaUpdated(): Promise<void> {
   await storageSet(STORAGE_KEYS.COOKIE_UA_LAST_DAILY, todayKey())
 }
 
-let activeSyncTask: Promise<number> | null = null
+let activeSyncTask: Promise<CookieUaSyncResult> | null = null
 
-/** 立即同步：遍历站点，仅对存在有效浏览器登录会话且确有 CK/UA 差异的站点执行同步，返回更新数量 */
-export function syncCookieUa(_reason: 'daily' | 'interval' | 'manual' = 'manual'): Promise<number> {
+/** 立即同步：遍历站点，仅对存在有效浏览器登录会话且确有 CK/UA 差异的站点执行同步 */
+export function syncCookieUa(
+  _reason: 'daily' | 'interval' | 'manual' = 'manual',
+): Promise<CookieUaSyncResult> {
   if (activeSyncTask) return activeSyncTask
   activeSyncTask = runSyncCookieUaOnce().finally(() => {
     activeSyncTask = null
@@ -99,46 +126,84 @@ export function syncCookieUa(_reason: 'daily' | 'interval' | 'manual' = 'manual'
   return activeSyncTask
 }
 
-async function runSyncCookieUaOnce(): Promise<number> {
+async function runSyncCookieUaOnce(): Promise<CookieUaSyncResult> {
   const [sites, customAliases] = await Promise.all([fetchSites(), loadCustomDomainAliases()])
   const ua = globalThis.navigator?.userAgent ?? ''
-  let updated = 0
+  const result: CookieUaSyncResult = {
+    updated: 0,
+    skipped: 0,
+    skippedDetail: { disabled: 0, updateDisabled: 0, api: 0, noCookie: 0, noDiff: 0 },
+    failed: [],
+  }
+  const skip = (reason: keyof CookieUaSkipDetail): void => {
+    result.skipped++
+    result.skippedDetail[reason]++
+  }
 
   for (const site of sites) {
-    if (!site.id || (!site.url && !site.domain)) continue
-    if (isApiSite(site)) continue
+    if (!site.id || (!site.url && !site.domain)) {
+      skip('noCookie')
+      continue
+    }
+    if (isApiSite(site)) {
+      skip('api')
+      continue
+    }
 
     const [isDisabled, isUpdateDisabled] = await Promise.all([
       loadDisableState(site),
       loadUpdateDisableState(site),
     ])
-    if (isDisabled || isUpdateDisabled) continue
+    if (isDisabled) {
+      skip('disabled')
+      continue
+    }
+    if (isUpdateDisabled) {
+      skip('updateDisabled')
+      continue
+    }
 
     const cookie = await resolveEffectiveSiteBrowserCookie(site, customAliases)
-    if (!cookie) continue
+    if (!cookie) {
+      skip('noCookie')
+      continue
+    }
     const hasAuth =
       hasValidBrowserSession(cookie) || hasConfiguredCookieNameMatch(site.cookie, cookie)
-    if (!hasAuth) continue
+    if (!hasAuth) {
+      skip('noCookie')
+      continue
+    }
 
     const ckChanged = hasCookieDiff(site.cookie, cookie)
     const uaChanged = hasUADiff(site.ua, ua, { isApi: false, serverCookie: site.cookie })
-    if (!ckChanged && !uaChanged) continue
+    if (!ckChanged && !uaChanged) {
+      skip('noDiff')
+      continue
+    }
 
-    const result = await syncSiteToServer(
+    const outcome = await syncSiteToServer(
       { ...site, browserCookies: cookie },
       { customAliases },
     )
-    if (result.ok) updated++
+    if (outcome.ok) {
+      result.updated++
+    } else {
+      result.failed.push({
+        name: site.name || site.domain || String(site.id ?? ''),
+        message: outcome.message || '更新失败',
+      })
+    }
   }
-  return updated
+  return result
 }
 
-/** 每日首次：若开启且今日未跑过则同步 */
-export async function runDailyCookieUaIfNeeded(): Promise<number | null> {
+/** 每日首次：若开启且今日未跑过则同步；有失败时不写当天标记，下次启动可重试 */
+export async function runDailyCookieUaIfNeeded(): Promise<CookieUaSyncResult | null> {
   const cfg = await loadCookieUaConfig()
   if (!cfg.dailyFirstEnabled) return null
   if (!(await shouldRunDailyCookieUaUpdate())) return null
-  const n = await syncCookieUa('daily')
-  await markDailyCookieUaUpdated()
-  return n
+  const result = await syncCookieUa('daily')
+  if (!result.failed.length) await markDailyCookieUaUpdated()
+  return result
 }
