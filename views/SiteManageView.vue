@@ -621,10 +621,9 @@ import {
   syncSiteToServer,
   clearSiteBrowserCookie,
   testConnection,
-  loadDisableState,
   saveDisableState,
-  loadUpdateDisableState,
   saveUpdateDisableState,
+  withSiteDisableStates,
   buildSiteRows,
   applySiteFilters,
   migrateSiteFilters,
@@ -765,15 +764,7 @@ async function load(): Promise<void> {
     browserSessionMap.value = buildBrowserCookieMap(allCookies)
     customAliasesCache.value = customAliases
 
-    const configured = await Promise.all(
-      serverSites.map(async (s): Promise<Site> => {
-        const [isDisabled, isUpdateDisabled] = await Promise.all([
-          loadDisableState(s),
-          loadUpdateDisableState(s),
-        ])
-        return { ...s, isDisabled, isUpdateDisabled }
-      }),
-    )
+    const configured = await withSiteDisableStates(serverSites)
     configuredCache.value = configured
     rebuildRows()
 

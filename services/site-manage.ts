@@ -836,3 +836,18 @@ export async function saveUpdateDisableState(site: Site, value: boolean): Promis
     draft.sites = { ...(draft.sites || {}), autoUpdateDisabledIds: [...ids] }
   })
 }
+
+/** 批量读取禁用/不自动更新标记，供列表与同步共用同一份口径 */
+export async function withSiteDisableStates(sites: Site[]): Promise<Site[]> {
+  const store = await getPublicStore()
+  const disabledIds = new Set(store.sites?.disabledIds || [])
+  const updateDisabledIds = new Set(store.sites?.autoUpdateDisabledIds || [])
+  return sites.map((site) => {
+    const id = siteStateId(site)
+    return {
+      ...site,
+      isDisabled: id !== null && disabledIds.has(id),
+      isUpdateDisabled: id !== null && updateDisabledIds.has(id),
+    }
+  })
+}
