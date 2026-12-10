@@ -385,7 +385,7 @@ function setupTotpStepWakeupListener(): void {
   if (totpWakeupListenerBound) return
   totpWakeupListenerBound = true
   const wakeUp = () => {
-    if (totpFilled || !cachedMatchedSite) return
+    if (totpFilled || !cachedMatchedSiteName) return
     totpStopped = false
     totpInputWaitCount = 0
     setupTotpDomObserver()
