@@ -11,7 +11,7 @@ import {
   runBackupJob,
   startBackupJob,
 } from '../services/backup-job'
-import { runDailyCookieUaIfNeeded, syncCookieUa } from '../services/cookie-sync'
+import { runDailyCookieUaIfNeeded, syncCookieUa, type CookieUaSyncResult } from '../services/cookie-sync'
 import {
   closeAutoOpenedTabs,
   openAllSites,
@@ -67,6 +67,20 @@ function restrictExtensionStorageAccess(): void {
       ?.catch(() => undefined)
   } catch {
     /* 当前浏览器内核不支持 setAccessLevel 时保持默认权限行为 */
+  }
+}
+
+/** 把同步结果写进控制台，便于排查“显示成功但没更新” */
+function logCookieUaResult(reason: string, result: CookieUaSyncResult): void {
+  const d = result.skippedDetail
+  const summary =
+    `[Cookie/UA] ${reason}: 更新 ${result.updated}，跳过 ${result.skipped}` +
+    `（禁用 ${d.disabled}、不自动更新 ${d.updateDisabled}、接口站 ${d.api}、` +
+    `无登录态 ${d.noCookie}、无差异 ${d.noDiff}），失败 ${result.failed.length}`
+  if (result.failed.length) {
+    console.warn(summary, result.failed.slice(0, 5))
+  } else {
+    console.info(summary)
   }
 }
 
@@ -260,7 +274,7 @@ export default defineBackground(() => {
     await runBackupJob('mp', 'scheduled')
   })
   registerAlarmHandler(ALARM.COOKIE_UA_UPDATE, async () => {
-    await syncCookieUa('interval')
+    logCookieUaResult('定时', await syncCookieUa('interval'))
   })
   registerAlarmHandler(ALARM.SITE_AUTO_OPEN, async () => {
     await openAllSites('interval')
@@ -280,9 +294,11 @@ export default defineBackground(() => {
     .catch((e) => console.error('[MoviePilot] daily wallpaper check failed:', e))
 
   // 扩展启动或 Service Worker 唤醒时执行到期的 Cookie/UA 更新和每月开站任务。
-  void runDailyCookieUaIfNeeded().catch((e) =>
-    console.error('[MoviePilot] daily cookie/ua update failed:', e),
-  )
+  void runDailyCookieUaIfNeeded()
+    .then((result) => {
+      if (result) logCookieUaResult('每日', result)
+    })
+    .catch((e) => console.error('[MoviePilot] daily cookie/ua update failed:', e))
   void runMonthlySiteAutoOpenIfNeeded().catch((e) =>
     console.error('[MoviePilot] monthly site auto-open failed:', e),
   )
