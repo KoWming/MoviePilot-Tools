@@ -197,7 +197,7 @@ export async function buildContentBootstrapSnapshot(
   const [config, blacklist, publicStore] = await Promise.all([
     getWebEmbedFeaturesConfig(),
     loadBlacklist().catch(() => []),
-    getPublicStore().catch(() => ({ schema: 1 as const })),
+    getPublicStore().catch(() => ({ schema: 1 as const, ui: undefined })),
   ])
   const blacklistPolicy = resolveBlacklistPolicy(blacklist, ctx.origin)
   const theme = publicStore.ui?.theme || 'auto'
