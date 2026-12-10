@@ -1066,15 +1066,22 @@ async function updateAll(): Promise<void> {
     return
   }
   let ok = 0
+  const fails: string[] = []
   for (const s of list) {
     try {
-      if ((await syncSiteToServer(s, { customAliases: customAliasesCache.value })).ok) ok++
+      const result = await syncSiteToServer(s, { customAliases: customAliasesCache.value })
+      if (result.ok) ok++
+      else fails.push(`${s.name || s.domain || s.id}: ${result.message || '更新失败'}`)
     } catch {
-      /* 单个站点同步失败时继续处理其余站点。 */
+      fails.push(`${s.name || s.domain || s.id}: 更新失败`)
     }
   }
   await refresh()
-  ElMessage.success(`已更新 ${ok} 个站点`)
+  if (fails.length) {
+    ElMessage.warning(`已更新 ${ok} 个，失败 ${fails.length} 个：${fails.slice(0, 3).join('；')}`)
+  } else {
+    ElMessage.success(`已更新 ${ok} 个站点`)
+  }
 }
 
 // 单站操作
